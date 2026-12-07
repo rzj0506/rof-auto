@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Forever 自动助手
 // @namespace    https://github.com/rzj0506/rof-auto
-// @version      1.2.0
+// @version      1.2.1
 // @description  自动重刷副本、按职业选择技能、走位和拾取 RO Forever 掉落。
 // @match        https://ro-forever.com/play/*
 // @run-at       document-idle
@@ -269,7 +269,7 @@
     swordman: '剑士', thief: '盗贼', wizard: '巫师',
   };
   const SETTING_KEY = 'rof-auto.preferences.v1';
-  const VERSION = '1.2.0';
+  const VERSION = '1.2.1';
   const TOGGLES = {
     repeat: '重复刷副本', skills: '自动选技能', rarity: '稀有度优先',
     move: '自动走位', loot: '自动拾取',
@@ -284,6 +284,8 @@
   const TICK_MS = 65;
   const LOOKAHEAD = 0.75;
   const SAFE_MARGIN = 8;
+  const ESCAPE_STEPS = 22;
+  const ESCAPE_REPLAN = 1.25;
   const pickDelay = 550;
 
   let enabled = false;
@@ -293,6 +295,8 @@
   let townRead;
   let anchor;
   let routes;
+  let escapePlan;
+  let motionProbe;
   let enemyMotion = new WeakMap();
   let pickAttempt;
   let observedPick;
@@ -399,6 +403,8 @@
     activeRun = run;
     anchor = run ? { x: run.x, z: run.z, gat: run.gat } : null;
     routes = null;
+    escapePlan = null;
+    motionProbe = null;
     enemyMotion = new WeakMap();
     pickAttempt = null;
     observedPick = null;
@@ -408,7 +414,10 @@
 
   function rankOption(option) {
     if (option.kind !== 'skill') return 0;
-    return option.snUpgrade ? 3 : Number(option.upgrade) || 0;
+    const tier = Number(option.upgrade);
+    // Only the rare badges outrank configured priorities. Tier 1 is an ordinary effect.
+    if (option.snUpgrade || tier === 3) return 3;
+    return tier === 2 ? 2 : 0;
   }
 
   function bestSkill(run) {
@@ -452,7 +461,7 @@
       const learned = candidates.find(({ id, level }) => run?.skills?.get(id) > level);
       if (learned) {
         const match = requested?.option.id === learned.id;
-        const tier = ['无稀有效果', '普通效果', '稀有', '极稀有'][requested?.rarity];
+        const tier = ['普通', null, '稀有', '极稀有'][requested?.rarity];
         const detail = match ? ' · ' + (tier ?? '普通') + ' · 优先级 ' + requested.priority :
           requested ? ' · 脚本原选 ' + skillName(requested.option.id) : ' · 外部选择';
         panel.lastPick.textContent = '最近已选第 ' + (learned.index + 1) + ' 项 · ' + skillName(learned.id) + detail;
@@ -546,6 +555,15 @@
     return true;
   }
 
+  function cellNeighbors(grid, cell) {
+    const col = cell % grid.w;
+    return [col > 0 ? cell - 1 : -1, col < grid.w - 1 ? cell + 1 : -1, cell - grid.w, cell + grid.w];
+  }
+
+  function cellPoint(grid, cell) {
+    return { cell, x: (cell % grid.w + 0.5) * CELL, z: -(Math.floor(cell / grid.w) + 0.5) * CELL };
+  }
+
   function routeFromHero(run) {
     const grid = run.gat;
     const { w, h, walk } = grid;
@@ -559,9 +577,7 @@
         const cell = queue[i];
         const path = cells.get(cell);
         if (path.length >= ROUTE_RADIUS) continue;
-        const col = cell % w;
-        const neighbors = [col > 0 ? cell - 1 : -1, col < w - 1 ? cell + 1 : -1, cell - w, cell + w];
-        for (const next of neighbors) {
+        for (const next of cellNeighbors(grid, cell)) {
           if (next < 0 || next >= w * h || !walk[next] || cells.has(next)) continue;
           cells.set(next, { length: path.length + 1, first: i === 0 ? next : path.first });
           queue.push(next);
@@ -574,10 +590,91 @@
 
   function firstWaypoint(run, target, path) {
     if (clearPath(run, run, target) || !path) return target;
-    return {
-      x: (path.first % run.gat.w + 0.5) * CELL,
-      z: -(Math.floor(path.first / run.gat.w) + 0.5) * CELL,
-    };
+    return cellPoint(run.gat, path.first);
+  }
+
+  function openExits(run, point) {
+    let count = 0;
+    for (const [dx, dz] of [[14, 0], [-14, 0], [0, 14], [0, -14]]) {
+      if (clearPath(run, point, { x: point.x + dx, z: point.z + dz })) count++;
+    }
+    return count;
+  }
+
+  function findEscapePath(run, dangerAt, blockedCell) {
+    const grid = run.gat;
+    const start = run.cellOf(run.x, run.z);
+    if (start < 0) return [];
+    const origin = { cell: start, steps: 0, cost: 0, previous: null };
+    const nodes = new Map([[start, origin]]);
+    const queue = [[origin]];
+    let goal;
+    let best = Infinity;
+    // The priority buckets bound the search to nearby tiles while allowing detours around the pack.
+    for (let cost = 0; cost < queue.length && cost < best; cost++) {
+      for (const node of queue[cost] ?? []) {
+        if (nodes.get(node.cell) !== node) continue;
+        if (node.steps >= 3) {
+          const remainingWalls = 4 - openExits(run, node.point);
+          const score = node.cost + 8 * remainingWalls + 4 * node.risk.hit +
+            8 * node.risk.pressure + 5 * Math.max(0, 11 - node.steps);
+          if (score < best) {
+            goal = node;
+            best = score;
+          }
+        }
+        if (node.steps >= ESCAPE_STEPS) continue;
+        for (const next of cellNeighbors(grid, node.cell)) {
+          if (!grid.walk[next]) continue;
+          const known = nodes.get(next);
+          if (known && known.cost <= cost + 1) continue;
+          const steps = node.steps + 1;
+          const point = cellPoint(grid, next);
+          const risk = dangerAt(point.x, point.z, Math.min(LOOKAHEAD, steps * CELL / Math.max(1, run.speed)));
+          const nextCost = cost + 1 + Math.ceil(Math.min(12, risk.hit / 7 + risk.pressure / 3)) +
+            (steps === 1 && next === blockedCell ? 12 : 0);
+          if (known && known.cost <= nextCost) continue;
+          const step = { cell: next, point, steps, cost: nextCost, risk, previous: node };
+          nodes.set(next, step);
+          (queue[nextCost] ??= []).push(step);
+        }
+      }
+    }
+    const path = [];
+    for (let node = goal; node?.previous; node = node.previous) path.push(node.point);
+    return path.reverse();
+  }
+
+  function escapeWaypoint(run, dangerAt, stalled) {
+    const current = run.cellOf(run.x, run.z);
+    if (escapePlan?.grid !== run.gat || stalled || run.t - escapePlan.started >= ESCAPE_REPLAN) {
+      const blockedCell = stalled ? escapePlan?.path[0]?.cell : undefined;
+      escapePlan = { grid: run.gat, path: findEscapePath(run, dangerAt, blockedCell), started: run.t };
+    }
+    const path = escapePlan.path;
+    const reached = path.findIndex(point => point.cell === current);
+    if (reached >= 0) path.splice(0, reached + 1);
+    if (!path.length) {
+      escapePlan = null;
+      return null;
+    }
+    let goal = path[0];
+    for (const point of path) {
+      if (separation(run, point) > 18 || !clearPath(run, run, point)) break;
+      goal = point;
+    }
+    return goal;
+  }
+
+  function movementStalled(run) {
+    if (motionProbe?.grid !== run.gat || !heldKeys.size || run.t < motionProbe.time) {
+      motionProbe = { grid: run.gat, x: run.x, z: run.z, time: run.t };
+      return false;
+    }
+    if (run.t - motionProbe.time < 0.45) return false;
+    const stalled = separation(run, motionProbe) < 2;
+    motionProbe = { grid: run.gat, x: run.x, z: run.z, time: run.t };
+    return stalled;
   }
 
   function dangerSampler(run) {
@@ -721,13 +818,26 @@
     let best;
     let bestScore = -Infinity;
     for (const move of moves) {
-      const progress = goal ? distance - Math.min(...move.samples.map(point => separation(point, goal))) : 0;
+      const escaping = mode === 'escape' || mode === 'escape-route';
+      if (escaping && (!move.codes.length || separation(run, move.samples[0]) < 0.2)) continue;
+      const samples = mode === 'escape-route' ? move.samples.slice(0, 3) : move.samples;
+      const progress = goal ? distance - Math.min(...samples.map(point => separation(point, goal))) : 0;
       if (mode === 'loot' && move.codes.length && progress <= 0.5) continue;
       const direction = move.codes.join(',');
-      const score = progress * (mode === 'escape' ? 0.1 : 1.5) - move.pressure * 22 +
-        move.travelled * 0.06 + (direction === lastDirection && direction ? 0.5 : 0);
-      // A gold pile or waypoint must never outweigh a predicted hit.
-      if (best && (move.hit > best.hit + 0.01 || (Math.abs(move.hit - best.hit) <= 0.01 && score <= bestScore))) continue;
+      const continuity = direction === lastDirection && direction ? 0.5 : 0;
+      let score;
+      if (mode === 'escape-route') {
+        if (progress <= 0.15) continue;
+        score = progress * 7 - Math.min(30, move.hit) * 0.08 - move.pressure * 0.5 + continuity;
+        if (score <= bestScore) continue;
+      } else {
+        const open = escaping || mode === 'roam' ? openExits(run, samples.at(-1)) : 0;
+        score = progress * (escaping ? 0.1 : 1.5) - move.pressure * 22 +
+          move.travelled * 0.06 + continuity + open * (escaping ? 2 : 0.6);
+        // Outside a committed escape route, projected contact outranks a destination.
+        if (best && (move.hit > best.hit + 0.01 ||
+            (Math.abs(move.hit - best.hit) <= 0.01 && score <= bestScore))) continue;
+      }
       best = move;
       bestScore = score;
     }
@@ -754,7 +864,15 @@
     const staying = moves[0];
     const angle = run.t * 0.19;
     const goal = { x: anchor.x + Math.cos(angle) * 64, z: anchor.z + Math.sin(angle) * 64 };
-    if (settings.move && (staying?.hit > 0 || staying?.pressure > 0.8)) {
+    const urgent = staying?.hit > 0 || staying?.pressure > 0.8;
+    const stalled = settings.move && movementStalled(run);
+    const cramped = settings.move && (escapePlan || urgent || stalled) && openExits(run, run) < 4;
+    if (!cramped) escapePlan = null;
+    if (cramped) {
+      const waypoint = escapeWaypoint(run, dangerAt, stalled);
+      if (waypoint && steer(run, moves, waypoint, 'escape-route')) return '正在脱困，向开阔处移动';
+    }
+    if (settings.move && (urgent || stalled)) {
       steer(run, moves, goal, 'escape');
       return '避开怪物和攻击';
     }
