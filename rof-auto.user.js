@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Forever 自动助手
 // @namespace    https://github.com/rzj0506/rof-auto
-// @version      1.1.0
+// @version      1.2.0
 // @description  自动重刷副本、按职业选择技能、走位和拾取 RO Forever 掉落。
 // @match        https://ro-forever.com/play/*
 // @run-at       document-idle
@@ -269,6 +269,7 @@
     swordman: '剑士', thief: '盗贼', wizard: '巫师',
   };
   const SETTING_KEY = 'rof-auto.preferences.v1';
+  const VERSION = '1.2.0';
   const TOGGLES = {
     repeat: '重复刷副本', skills: '自动选技能', rarity: '稀有度优先',
     move: '自动走位', loot: '自动拾取',
@@ -280,7 +281,9 @@
   const settings = loadSettings();
   const CELL = 5;
   const ROUTE_RADIUS = 38;
-  const TICK_MS = 120;
+  const TICK_MS = 65;
+  const LOOKAHEAD = 0.75;
+  const SAFE_MARGIN = 8;
   const pickDelay = 550;
 
   let enabled = false;
@@ -290,7 +293,9 @@
   let townRead;
   let anchor;
   let routes;
+  let enemyMotion = new WeakMap();
   let pickAttempt;
+  let observedPick;
   let retryAttempt;
   let manualUntil = 0;
   let lastDirection = '';
@@ -358,7 +363,7 @@
         if (typeof props.onChoose === 'function' && Number.isFinite(props.gatW)) view.hud = props;
       }
       if (Array.isArray(props?.pick?.options) && typeof props.onChoose === 'function') {
-        view.picker = { node, props };
+        view.picker = props;
       }
       if (typeof props?.character?.job === 'string' && typeof props.onEquipSlot === 'function') {
         view.townCharacter = props.character;
@@ -394,7 +399,9 @@
     activeRun = run;
     anchor = run ? { x: run.x, z: run.z, gat: run.gat } : null;
     routes = null;
+    enemyMotion = new WeakMap();
     pickAttempt = null;
+    observedPick = null;
     retryAttempt = null;
     lastDirection = '';
   }
@@ -407,14 +414,16 @@
   function bestSkill(run) {
     const priorities = settings.priorities[run.job.id] ?? {};
     const order = new Map((run.job.skills ?? JOB_SKILLS[run.job.id] ?? []).map((id, index) => [id, index]));
-    const candidates = run.pick.options.map((option, index) => ({ option, index }));
+    const candidates = run.pick.options.map((option, index) => ({
+      option, index, priority: priorities[option.id] ?? 0, rarity: rankOption(option),
+    }));
     return candidates.filter(({ option }) => {
       if (option.kind !== 'skill' || !isGameId(option.id)) return false;
       const current = Math.max(option.level ?? 0, run.skills?.get(option.id) ?? 0);
       return Number.isFinite(option.maxLevel) && current < option.maxLevel;
     }).sort((a, b) =>
-      (settings.rarity ? rankOption(b.option) - rankOption(a.option) : 0) ||
-      (priorities[b.option.id] ?? 0) - (priorities[a.option.id] ?? 0) ||
+      (settings.rarity ? b.rarity - a.rarity : 0) ||
+      b.priority - a.priority ||
       (order.get(a.option.id) ?? order.size) - (order.get(b.option.id) ?? order.size) ||
       a.option.id.localeCompare(b.option.id)
     )[0];
@@ -436,11 +445,40 @@
     }
   }
 
+  function observeSkillPick(run) {
+    const pick = run?.pick;
+    if (observedPick && observedPick.pick !== pick) {
+      const { candidates, requested } = observedPick;
+      const learned = candidates.find(({ id, level }) => run?.skills?.get(id) > level);
+      if (learned) {
+        const match = requested?.option.id === learned.id;
+        const tier = ['无稀有效果', '普通效果', '稀有', '极稀有'][requested?.rarity];
+        const detail = match ? ' · ' + (tier ?? '普通') + ' · 优先级 ' + requested.priority :
+          requested ? ' · 脚本原选 ' + skillName(requested.option.id) : ' · 外部选择';
+        panel.lastPick.textContent = '最近已选第 ' + (learned.index + 1) + ' 项 · ' + skillName(learned.id) + detail;
+      } else if (requested) {
+        panel.lastPick.textContent = '游戏已关闭选技面板，尚未确认 ' + skillName(requested.option.id) + ' 升级';
+      }
+      observedPick = null;
+    }
+    if (!enabled || !settings.skills || !Array.isArray(pick?.options)) {
+      observedPick = null;
+      return;
+    }
+    if (!observedPick) {
+      const candidates = [];
+      pick.options.forEach((option, index) => {
+        if (option.kind !== 'skill' || !isGameId(option.id)) return;
+        candidates.push({ id: option.id, index, level: run.skills?.get(option.id) ?? option.level ?? 0 });
+      });
+      observedPick = { pick, candidates };
+    }
+  }
+
   function chooseSkill(run, picker, now) {
     const pick = run.pick;
-    const actions = picker?.props;
-    if (!settings.skills || actions?.pick !== pick) return '等待选择技能';
-    if (run.banishing || actions.banishing) return '放逐模式中，等待手动操作';
+    if (!settings.skills || picker?.pick !== pick) return '等待选择技能';
+    if (run.banishing || picker.banishing) return '放逐模式中，等待手动操作';
     if (now - run.pickShownAt < pickDelay) return '等待技能面板';
     const best = bestSkill(run);
     const pickupOnly = pick.options.length && pick.options.every(option => option.kind === 'pickup');
@@ -448,15 +486,17 @@
     if (pickAttempt?.pick === pick && now - pickAttempt.at < 900) return '等待技能选择生效';
     pickAttempt = { pick, at: now };
     if (best || pickupOnly) {
-      const index = best?.index ?? 0;
-      const option = pick.options[index];
-      const row = Array.from(skillRows(picker.node)).find(node => node.key === option.id);
-      const card = row?.stateNode.querySelector(':scope > button:not(:disabled)');
-      if (card?.isConnected) card.click();
-      else actions.onChoose(index);
-      return best ? '选择技能 · ' + skillName(option.id) : '领取奖励';
+      if (!best) {
+        picker.onChoose(0);
+        return '领取奖励';
+      }
+      if (observedPick?.pick === pick) observedPick.requested = best;
+      // The active picker's handler accepts an option index from this exact offer.
+      picker.onChoose(best.index);
+      observeSkillPick(run);
+      return '选择技能 · ' + skillName(best.option.id);
     }
-    actions.onReroll?.();
+    picker.onReroll?.();
     return '可选技能已满级，重掷';
   }
 
@@ -542,18 +582,41 @@
 
   function dangerSampler(run) {
     const enemies = run.enemies.filter(enemy =>
-      enemy.hp > 0 && !enemy.hidden && enemy.state !== 'die' && separation(enemy, run) < 110
-    );
+      enemy.hp > 0 && enemy.state !== 'die' && separation(enemy, run) < 135
+    ).map(enemy => {
+      const previous = enemyMotion.get(enemy);
+      const distance = separation(enemy, run) || 1;
+      const speed = (enemy.def?.speed ?? 20) * (enemy.haste > 0 ? 1.3 : 1);
+      let vx = (run.x - enemy.x) * speed / distance;
+      let vz = (run.z - enemy.z) * speed / distance;
+      const elapsed = run.t - (previous?.time ?? -Infinity);
+      if (previous && elapsed >= 0 && elapsed <= 0.35) {
+        if (elapsed === 0) {
+          ({ vx, vz } = previous);
+        } else if (separation(enemy, previous) <= elapsed * (speed + 10)) {
+          vx = (enemy.x - previous.x) / elapsed;
+          vz = (enemy.z - previous.z) / elapsed;
+        }
+      }
+      enemyMotion.set(enemy, { x: enemy.x, z: enemy.z, time: run.t, vx, vz });
+      const delay = Math.max(enemy.stun || 0, enemy.state === 'walk' ? 0 : enemy.stateT || 0);
+      const radius = (enemy.def?.radius ?? 10) + 8;
+      return { x: enemy.x, z: enemy.z, vx, vz, radius, delay };
+    });
     const telegraphs = run.telegraphs.filter(attack =>
       ['circle', 'line'].includes(attack.skill?.shape) && attack.left > 0
     );
+    const shots = (run.mobShots ?? []).filter(shot => shot.e?.state !== 'die');
     const hazards = (run.hazards ?? []).filter(hazard => hazard.until > run.t);
-    return (x, z) => {
-      let danger = 0;
+    const margin = SAFE_MARGIN + (run.hp < run.maxHp * 0.45 ? 4 : 0);
+    return (x, z, time = 0) => {
+      let hit = 0;
+      let pressure = 0;
       for (const enemy of enemies) {
-        const radius = (enemy.def?.radius ?? 10) + 19;
-        const pressure = Math.max(0, radius + 20 - Math.hypot(enemy.x - x, enemy.z - z)) / 20;
-        danger += pressure * pressure * (enemy.def?.kind === 'mob' ? 8 : 16);
+        const travel = Math.max(0, time - enemy.delay);
+        const clearance = Math.hypot(enemy.x + enemy.vx * travel - x, enemy.z + enemy.vz * travel - z) - enemy.radius;
+        hit += Math.max(0, 2 - clearance);
+        pressure += (Math.max(0, margin - clearance) / margin) ** 2;
       }
       for (const attack of telegraphs) {
         const dx = x - attack.x;
@@ -566,20 +629,28 @@
           const side = Math.abs(dx * attack.dz - dz * attack.dx);
           clearance = Math.max(-forward, forward - size, side - width / 2);
         }
-        danger += Math.max(0, 9 - clearance) * (attack.left < 0.6 ? 14 : 9);
+        if (Math.abs(attack.left - time) <= 0.18) hit += Math.max(0, 4 - clearance) * 4;
+        if (attack.left >= time - 0.1) pressure += Math.max(0, 7 - clearance) / 7;
+      }
+      for (const shot of shots) {
+        if (Math.abs(shot.at - run.t - time) > 0.14) continue;
+        const clearance = Math.hypot(x - shot.x, z - shot.z) - 9;
+        hit += Math.max(0, 3 - clearance) * 3;
       }
       for (const hazard of hazards) {
+        if (hazard.until <= run.t + time) continue;
         const dx = x - hazard.x;
         const dz = z - hazard.z;
         if (hazard.kind === 'quagmire') {
-          danger += Math.max(0, hazard.half + 4 - Math.max(Math.abs(dx), Math.abs(dz))) * 2;
+          pressure += Math.max(0, hazard.half + 4 - Math.max(Math.abs(dx), Math.abs(dz))) / 5;
         } else if (hazard.kind === 'firewall') {
+          if ((hazard.armAt ?? 0) > run.t + time) continue;
           const along = Math.abs(dx * hazard.dx + dz * hazard.dz);
           const side = Math.abs(dx * hazard.dz - dz * hazard.dx);
-          danger += Math.max(0, 12 - Math.max(along - hazard.half, side)) * 8;
+          hit += Math.max(0, 7 - Math.max(along - hazard.half, side)) * 3;
         }
       }
-      return danger;
+      return { hit, pressure };
     };
   }
 
@@ -604,9 +675,9 @@
       if (!weight || distance <= run.pickupRange || distance > 120) continue;
       const path = paths.cells.get(run.cellOf(drop.x, drop.z));
       if (!path) continue;
-      const danger = dangerAt(drop.x, drop.z);
-      if (danger > 125) continue;
-      const score = weight - Math.max(path.length * CELL, distance) * 0.75 - danger * 0.65;
+      const risk = dangerAt(drop.x, drop.z, Math.min(LOOKAHEAD, distance / Math.max(1, run.speed)));
+      if (risk.hit > 0 || risk.pressure > 0.8) continue;
+      const score = weight - Math.max(path.length * CELL, distance) * 0.75 - risk.pressure * 35;
       if (score <= bestScore) continue;
       bestScore = score;
       chosen = { target: drop, path };
@@ -614,44 +685,56 @@
     return chosen;
   }
 
-  function steer(run, yaw, goal, dangerAt, mustReach) {
-    const baseDistance = separation(run, goal);
-    const baseDanger = dangerAt(run.x, run.z);
+  function sampleMovement(run, yaw, dangerAt) {
     const speed = run.speed;
-    if (!Number.isFinite(yaw) || !Number.isFinite(speed) || speed <= 0) {
-      setMovement([]);
-      return;
-    }
-    const reach = Math.min(21, Math.max(6, speed * 0.43), Math.max(4, baseDistance));
+    if (!Number.isFinite(yaw) || !Number.isFinite(speed) || speed <= 0) return [];
     const sin = Math.sin(yaw);
     const cos = Math.cos(yaw);
-    let bestScore = -baseDanger;
-    let bestCodes = [];
-    for (const [side, forward] of directions) {
-      const magnitude = Math.hypot(side, forward);
-      const dx = (cos * side - sin * forward) / magnitude;
-      const dz = (-sin * side - cos * forward) / magnitude;
-      let far = run;
-      for (let distance = 2; distance <= reach; distance += 2) {
-        const point = { x: run.x + dx * distance, z: run.z + dz * distance };
-        if (!clearPath(run, far, point)) break;
-        far = point;
-      }
-      if (far === run) continue;
+    return [[0, 0], ...directions].map(([side, forward]) => {
+      const magnitude = Math.hypot(side, forward) || 1;
+      const vx = (cos * side - sin * forward) * speed / magnitude;
+      const vz = (-sin * side - cos * forward) * speed / magnitude;
       const codes = [];
       if (forward) codes.push(forward > 0 ? 'ArrowUp' : 'ArrowDown');
       if (side) codes.push(side > 0 ? 'ArrowRight' : 'ArrowLeft');
-      const direction = codes.join(',');
-      const progress = baseDistance - separation(far, goal);
-      const danger = dangerAt(far.x, far.z);
-      const score = progress * (mustReach ? 5 : 3) + separation(far, run) * 0.13 -
-        danger + (direction === lastDirection ? 1 : 0);
-      if (score <= bestScore) continue;
+      const samples = [];
+      let x = run.x, z = run.z, hit = 0, pressure = 0;
+      const step = LOOKAHEAD / 18;
+      for (let i = 1; i <= 18; i++) {
+        // The game checks X and Z separately. Predict the same slide along walls.
+        const nextX = x + vx * step;
+        if (run.walkable(nextX, z)) x = nextX;
+        const nextZ = z + vz * step;
+        if (run.walkable(x, nextZ)) z = nextZ;
+        if (i % 2) continue;
+        const risk = dangerAt(x, z, i * step);
+        hit += risk.hit / (1 + i / 18);
+        pressure += risk.pressure;
+        samples.push({ x, z });
+      }
+      return { codes, samples, hit, pressure: pressure / samples.length, travelled: Math.hypot(x - run.x, z - run.z) };
+    }).filter(move => !move.codes.length || move.travelled > 0.5);
+  }
+
+  function steer(run, moves, goal, mode) {
+    const distance = goal ? separation(run, goal) : 0;
+    let best;
+    let bestScore = -Infinity;
+    for (const move of moves) {
+      const progress = goal ? distance - Math.min(...move.samples.map(point => separation(point, goal))) : 0;
+      if (mode === 'loot' && move.codes.length && progress <= 0.5) continue;
+      const direction = move.codes.join(',');
+      const score = progress * (mode === 'escape' ? 0.1 : 1.5) - move.pressure * 22 +
+        move.travelled * 0.06 + (direction === lastDirection && direction ? 0.5 : 0);
+      // A gold pile or waypoint must never outweigh a predicted hit.
+      if (best && (move.hit > best.hit + 0.01 || (Math.abs(move.hit - best.hit) <= 0.01 && score <= bestScore))) continue;
+      best = move;
       bestScore = score;
-      bestCodes = codes;
     }
-    lastDirection = bestCodes.join(',');
-    setMovement(bestCodes);
+    const codes = best?.codes ?? [];
+    lastDirection = codes.join(',');
+    setMovement(codes);
+    return codes.length > 0;
   }
 
   function moveInRun(run, engine) {
@@ -666,25 +749,31 @@
       return '等待地图数据';
     }
     if (anchor?.gat !== run.gat) anchor = { x: run.x, z: run.z, gat: run.gat };
-    const paths = settings.loot || canEnterPortal ? routeFromHero(run) : null;
     const dangerAt = dangerSampler(run);
+    const moves = sampleMovement(run, engine.cam.yaw, dangerAt);
+    const staying = moves[0];
+    const angle = run.t * 0.19;
+    const goal = { x: anchor.x + Math.cos(angle) * 64, z: anchor.z + Math.sin(angle) * 64 };
+    if (settings.move && (staying?.hit > 0 || staying?.pressure > 0.8)) {
+      steer(run, moves, goal, 'escape');
+      return '避开怪物和攻击';
+    }
+    const canLoot = settings.loot && run.drops.length > 0;
+    const paths = canLoot || canEnterPortal ? routeFromHero(run) : null;
     if (canEnterPortal) {
       const path = paths.cells.get(run.cellOf(run.portal.x, run.portal.z));
-      steer(run, engine.cam.yaw, firstWaypoint(run, run.portal, path), dangerAt, true);
+      steer(run, moves, firstWaypoint(run, run.portal, path), 'portal');
       return '前往结算传送门';
     }
-    const loot = settings.loot && findLoot(run, paths, dangerAt);
-    if (loot) {
-      steer(run, engine.cam.yaw, firstWaypoint(run, loot.target, loot.path), dangerAt, true);
+    const loot = canLoot && findLoot(run, paths, dangerAt);
+    if (loot && steer(run, moves, firstWaypoint(run, loot.target, loot.path), 'loot')) {
       return '前往拾取掉落';
     }
     if (!settings.move) {
       setMovement([]);
       return '等待可拾取的掉落';
     }
-    const angle = run.t * 0.19;
-    const goal = { x: anchor.x + Math.cos(angle) * 64, z: anchor.z + Math.sin(angle) * 64 };
-    steer(run, engine.cam.yaw, goal, dangerAt, false);
+    steer(run, moves, goal, 'roam');
     return '自动走位中';
   }
 
@@ -787,11 +876,16 @@
       const input = document.createElement('input');
       input.dataset.skillId = id;
       Object.assign(input, { type: 'number', min: '0', max: '999', step: '1', value: priorities[id] ?? 0 });
-      input.addEventListener('change', () => {
-        priorities[id] = normalizePriority(input.value);
-        input.value = priorities[id];
-        saveSettings();
-      });
+      const apply = () => {
+        const value = normalizePriority(input.value);
+        if (value !== (priorities[id] ?? 0)) {
+          priorities[id] = value;
+          saveSettings();
+        }
+        return value;
+      };
+      input.addEventListener('input', apply);
+      input.addEventListener('change', () => { input.value = apply(); });
       details.append(name, level);
       row.append(details, input);
       panel.skills.append(row);
@@ -883,13 +977,15 @@
       '.options label{display:flex;align-items:center;gap:5px} input{accent-color:#8bb4ff}',
       'h2{font-size:13px;margin:12px 0 0;padding-top:9px;border-top:1px solid #46536b}',
       '.skill-state,.hint{font-size:12px;margin:3px 0 7px} .skill-state:empty,.skills small:empty{display:none}',
+      '.last-pick:empty{display:none}',
       '.skills label{display:flex;align-items:center;',
       'justify-content:space-between;gap:8px;padding:3px 0} .skills input{width:56px}',
       '.skills small{display:block;color:#b5c3da} .refresh{margin:4px 0}',
       '.handle{cursor:grab;touch-action:none;user-select:none}.handle:active{cursor:grabbing}',
       '</style>',
-      '<section hidden><header><strong class="handle">RO Forever 助手</strong><button type="button" class="start">启动（F8）</button></header>',
-      '<p class="status" role="status">已暂停</p><div class="options"></div>',
+      '<section hidden><header><strong class="handle">RO Forever 助手 v' + VERSION + '</strong>',
+      '<button type="button" class="start">启动（F8）</button></header>',
+      '<p class="status" role="status">已暂停</p><p class="last-pick"></p><div class="options"></div>',
       '<h2 class="job">请先选择角色</h2><button type="button" class="refresh" hidden>读取当前角色技能</button>',
       '<p class="skill-state"></p><p class="hint">优先级数字越大越优先。</p><div class="skills"></div></section>',
       '<button type="button" class="open handle" aria-expanded="false">RO 助手</button>',
@@ -926,6 +1022,7 @@
       host, open, start, refresh, drag, rows: new Map(),
       status: shadow.querySelector('.status'), job: shadow.querySelector('.job'),
       skillState: shadow.querySelector('.skill-state'), skills: shadow.querySelector('.skills'),
+      lastPick: shadow.querySelector('.last-pick'),
     };
   }
 
@@ -934,6 +1031,7 @@
     const run = view.hud?.run ?? view.result?.run;
     changeRun(run);
     const job = syncRole(view, run);
+    observeSkillPick(run);
     if (!enabled) return;
     if (document.hidden || panel.drag.isDragging() || manualKeys.size || performance.now() < manualUntil) {
       setMovement([]);
