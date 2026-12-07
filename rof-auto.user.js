@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Forever 自动助手
 // @namespace    https://github.com/rzj0506/rof-auto
-// @version      1.0.0
+// @version      1.1.0
 // @description  自动重刷副本、按职业选择技能、走位和拾取 RO Forever 掉落。
 // @match        https://ro-forever.com/play/*
 // @run-at       document-idle
@@ -64,16 +64,16 @@
       'kn_autocounter', 'kn_twohandquicken', 'sm_twohand', 'kn_spearmastery',
     ],
     mage: [
-      'mg_soulstrike', 'mg_firebolt', 'mg_coldbolt', 'mg_frostdiver', 'mg_lightningbolt', 'mg_napalmbeat',
-      'mg_fireball', 'mg_thunderstorm', 'mg_srecovery',
+      'mg_firebolt', 'mg_coldbolt', 'mg_frostdiver', 'mg_lightningbolt', 'mg_napalmbeat',
+      'mg_fireball', 'mg_thunderstorm', 'mg_srecovery', 'mg_energycoat',
     ],
     merchant: [
       'mc_mammonite', 'mc_cartrevolution', 'mc_loud', 'mc_overcharge', 'mc_inccarry', 'mc_pushcart',
     ],
     monk: [
       'al_demonbane', 'al_ruwach', 'al_heal', 'al_blessing', 'al_incagi', 'al_decagi',
-      'mo_ironhand', 'mo_callspirits', 'mo_fingeroffensive', 'mo_investigate', 'mo_tripleattack', 'mo_chaincombo',
-      'mo_combofinish', 'mo_explosionspirits', 'mo_extremityfist', 'mo_steelbody',
+      'mo_ironhand', 'mo_callspirits', 'mo_absorbspirits', 'mo_fingeroffensive', 'mo_investigate',
+      'mo_tripleattack', 'mo_chaincombo', 'mo_combofinish', 'mo_explosionspirits', 'mo_extremityfist', 'mo_steelbody',
     ],
     novice: [
       'nv_basic', 'nv_firstaid',
@@ -89,13 +89,13 @@
       'rg_stripweapon', 'rg_plagiarism',
     ],
     sage: [
-      'mg_soulstrike', 'mg_firebolt', 'mg_coldbolt', 'mg_frostdiver', 'mg_lightningbolt', 'mg_napalmbeat',
-      'mg_fireball', 'mg_thunderstorm', 'mg_srecovery', 'wz_earthspike', 'wz_heavendrive', 'sa_advancedbook',
+      'mg_firebolt', 'mg_coldbolt', 'mg_frostdiver', 'mg_lightningbolt', 'mg_napalmbeat',
+      'mg_fireball', 'mg_thunderstorm', 'mg_srecovery', 'mg_energycoat', 'wz_earthspike', 'wz_heavendrive', 'sa_advancedbook',
       'sa_dragonology', 'sa_autospell', 'sa_freecast', 'sa_volcano', 'sa_deluge', 'sa_violentgale',
       'sa_abracadabra',
     ],
     supernovice: [
-      'sm_bash', 'sm_magnum', 'sm_endure', 'sm_sword', 'sm_recovery', 'mg_soulstrike',
+      'sm_bash', 'sm_magnum', 'sm_endure', 'sm_sword', 'sm_recovery',
       'mg_firebolt', 'mg_coldbolt', 'mg_lightningbolt', 'mg_frostdiver', 'mg_napalmbeat', 'mg_fireball',
       'mg_thunderstorm', 'mg_srecovery', 'al_heal', 'al_blessing', 'al_incagi', 'al_decagi',
       'al_demonbane', 'al_ruwach', 'al_angelus', 'al_crucis', 'mc_mammonite', 'mc_inccarry',
@@ -109,8 +109,8 @@
       'tf_double', 'tf_miss', 'tf_poison', 'tf_sprinklesand', 'tf_steal',
     ],
     wizard: [
-      'mg_soulstrike', 'mg_firebolt', 'mg_coldbolt', 'mg_frostdiver', 'mg_lightningbolt', 'mg_napalmbeat',
-      'mg_fireball', 'mg_thunderstorm', 'mg_srecovery', 'wz_stormgust', 'wz_vermilion', 'wz_meteor',
+      'mg_firebolt', 'mg_coldbolt', 'mg_frostdiver', 'mg_lightningbolt', 'mg_napalmbeat',
+      'mg_fireball', 'mg_thunderstorm', 'mg_srecovery', 'mg_energycoat', 'wz_stormgust', 'wz_vermilion', 'wz_meteor',
       'wz_jupitel', 'wz_heavendrive',
     ],
   };
@@ -204,6 +204,7 @@
     mg_lightningbolt: "Lightning Bolt",
     mg_napalmbeat: "Napalm Beat",
     mg_soulstrike: "Soul Strike",
+    mg_energycoat: "Energy Coat",
     mg_srecovery: "Increase SP Recovery",
     mg_thunderstorm: "Thunder Storm",
     mo_callspirits: "Summon Spirit Sphere",
@@ -212,6 +213,7 @@
     mo_explosionspirits: "Fury",
     mo_extremityfist: "Asura Strike",
     mo_fingeroffensive: "Throw Spirit Sphere",
+    mo_absorbspirits: "Absorb Spirit Sphere",
     mo_investigate: "Occult Impaction",
     mo_ironhand: "Iron Fists",
     mo_steelbody: "Mental Strength",
@@ -271,6 +273,10 @@
     repeat: '重复刷副本', skills: '自动选技能', rarity: '稀有度优先',
     move: '自动走位', loot: '自动拾取',
   };
+  const SKILL_MODES = {
+    al_holylight: 'cast', al_demonbane: 'melee', al_crucis: 'melee',
+    pr_aspersio: 'melee', pr_macemastery: 'melee',
+  };
   const settings = loadSettings();
   const CELL = 5;
   const ROUTE_RADIUS = 38;
@@ -279,8 +285,9 @@
 
   let enabled = false;
   let activeRun;
-  let activeJob;
   let skillListKey = '';
+  let townSkillSnapshot;
+  let townRead;
   let anchor;
   let routes;
   let pickAttempt;
@@ -289,6 +296,7 @@
   let lastDirection = '';
   const heldKeys = new Set();
   const manualKeys = new Set();
+  const seenSkills = new Map();
   const directions = [
     [-1, 0], [-1, 1], [0, 1], [1, 1], [1, 0], [1, -1], [0, -1], [-1, -1],
   ];
@@ -304,14 +312,19 @@
     const result = { priorities: Object.create(null) };
     for (const name of Object.keys(TOGGLES)) result[name] = saved?.[name] !== false;
     for (const [job, priorities] of Object.entries(saved?.priorities ?? {})) {
-      if (Object.hasOwn(JOB_SKILLS, job) && priorities && typeof priorities === 'object') {
-        result.priorities[job] = Object.create(null);
-        for (const id of JOB_SKILLS[job]) {
-          if (Object.hasOwn(priorities, id)) result.priorities[job][id] = normalizePriority(priorities[id]);
-        }
+      if (!isGameId(job) || !priorities || typeof priorities !== 'object') continue;
+      const perJob = result.priorities[job] = Object.create(null);
+      for (const [id, value] of Object.entries(priorities)) {
+        if (isGameId(id)) perJob[id] = normalizePriority(value);
       }
     }
+    const point = saved?.panelPosition;
+    if (Number.isFinite(point?.right) && Number.isFinite(point?.bottom)) result.panelPosition = point;
     return result;
+  }
+
+  function isGameId(id) {
+    return typeof id === 'string' && /^[a-z][a-z0-9_]*$/.test(id);
   }
 
   function normalizePriority(value) {
@@ -344,9 +357,21 @@
         if (typeof props.onRetry === 'function') view.result = props;
         if (typeof props.onChoose === 'function' && Number.isFinite(props.gatW)) view.hud = props;
       }
-      if (Array.isArray(props?.pick?.options) && typeof props.onChoose === 'function') view.pick = props;
-      if (typeof props?.character?.job === 'string' && typeof props.onDialog === 'function') {
-        view.character = props.character;
+      if (Array.isArray(props?.pick?.options) && typeof props.onChoose === 'function') {
+        view.picker = { node, props };
+      }
+      if (typeof props?.character?.job === 'string' && typeof props.onEquipSlot === 'function') {
+        view.townCharacter = props.character;
+      }
+      if (Array.isArray(props?.characters) && typeof props.onPlay === 'function') {
+        view.selectedCharacter = props.characters.find(character => character.id === props.selected);
+      }
+      if (typeof props?.bar?.onSkills === 'function' && typeof props.bar.skills === 'boolean') {
+        view.skillBar = props.bar;
+      }
+      if (Array.isArray(props?.job?.skills) && typeof props.spell === 'boolean' &&
+          props.discovered && typeof props.onClose === 'function') {
+        view.skillWindow = { node, props };
       }
       if (!view.engine && typeof node.type === 'function') {
         for (let hook = node.memoizedState; hook; hook = hook.next) {
@@ -381,15 +406,17 @@
 
   function bestSkill(run) {
     const priorities = settings.priorities[run.job.id] ?? {};
+    const order = new Map((run.job.skills ?? JOB_SKILLS[run.job.id] ?? []).map((id, index) => [id, index]));
     const candidates = run.pick.options.map((option, index) => ({ option, index }));
     return candidates.filter(({ option }) => {
-      if (option.kind !== 'skill') return false;
+      if (option.kind !== 'skill' || !isGameId(option.id)) return false;
       const current = Math.max(option.level ?? 0, run.skills?.get(option.id) ?? 0);
       return Number.isFinite(option.maxLevel) && current < option.maxLevel;
     }).sort((a, b) =>
       (settings.rarity ? rankOption(b.option) - rankOption(a.option) : 0) ||
       (priorities[b.option.id] ?? 0) - (priorities[a.option.id] ?? 0) ||
-      a.index - b.index
+      (order.get(a.option.id) ?? order.size) - (order.get(b.option.id) ?? order.size) ||
+      a.option.id.localeCompare(b.option.id)
     )[0];
   }
 
@@ -397,23 +424,39 @@
     window.dispatchEvent(new KeyboardEvent(type, { code, key, bubbles: true, cancelable: true }));
   }
 
-  function chooseSkill(run, pick, now) {
-    if (!settings.skills || !pick || pick.pick !== run.pick) return '等待选择技能';
-    if (run.banishing || pick.banishing) return '放逐模式中，等待手动操作';
+  // Game skill rows are keyed by ID, independently of the displayed language.
+  function* skillRows(parent) {
+    const pending = [parent.child];
+    while (pending.length) {
+      const node = pending.pop();
+      if (!node) continue;
+      if (node.stateNode?.localName === 'li' && isGameId(node.key)) yield node;
+      if (node.sibling) pending.push(node.sibling);
+      if (node.child) pending.push(node.child);
+    }
+  }
+
+  function chooseSkill(run, picker, now) {
+    const pick = run.pick;
+    const actions = picker?.props;
+    if (!settings.skills || actions?.pick !== pick) return '等待选择技能';
+    if (run.banishing || actions.banishing) return '放逐模式中，等待手动操作';
     if (now - run.pickShownAt < pickDelay) return '等待技能面板';
     const best = bestSkill(run);
-    const pickupOnly = run.pick.options.length && run.pick.options.every(option => option.kind === 'pickup');
+    const pickupOnly = pick.options.length && pick.options.every(option => option.kind === 'pickup');
     if (!best && !pickupOnly && !(run.rerolls > 0)) return '可选技能已满级，等待手动处理';
-    if (pickAttempt?.pick === run.pick && now - pickAttempt.at < 900) return '等待技能选择生效';
-    pickAttempt = { pick: run.pick, at: now };
+    if (pickAttempt?.pick === pick && now - pickAttempt.at < 900) return '等待技能选择生效';
+    pickAttempt = { pick, at: now };
     if (best || pickupOnly) {
-      const digit = String((best?.index ?? 0) + 1);
-      sendKey('keydown', 'Digit' + digit, digit);
-      sendKey('keyup', 'Digit' + digit, digit);
-      return best ? '选择技能 · ' + (SKILL_NAMES[best.option.id] ?? best.option.name) : '领取奖励';
+      const index = best?.index ?? 0;
+      const option = pick.options[index];
+      const row = Array.from(skillRows(picker.node)).find(node => node.key === option.id);
+      const card = row?.stateNode.querySelector(':scope > button:not(:disabled)');
+      if (card?.isConnected) card.click();
+      else actions.onChoose(index);
+      return best ? '选择技能 · ' + skillName(option.id) : '领取奖励';
     }
-    sendKey('keydown', 'KeyR', 'r');
-    sendKey('keyup', 'KeyR', 'r');
+    actions.onReroll?.();
     return '可选技能已满级，重掷';
   }
 
@@ -654,29 +697,105 @@
     panel.status.textContent = status;
   }
 
-  function showJob(job, liveSkills) {
-    const ids = Array.isArray(liveSkills) ? liveSkills : (JOB_SKILLS[job] ?? []);
+  function skillName(id) {
+    return SKILL_NAMES[id] ?? seenSkills.get(id)?.name ?? id;
+  }
+
+  function roleSkillIds(job, spell, mounted) {
+    const mode = spell ? 'cast' : 'melee';
+    return (job.skills ?? JOB_SKILLS[job.id] ?? []).filter(id =>
+      id !== 'basic_rod' && (mounted !== false || !job.mountSkills?.includes(id)) &&
+      (typeof spell !== 'boolean' || !SKILL_MODES[id] || SKILL_MODES[id] === mode)
+    );
+  }
+
+  function requestTownSkills() {
+    const view = readGame();
+    if (!view.townCharacter || !view.skillBar) return;
+    if (view.skillBar.skills) return syncRole(view);
+    townRead = { character: view.townCharacter, expires: performance.now() + 2500 };
+    view.skillBar.onSkills();
+  }
+
+  function syncRole(view, run) {
+    const town = view.townCharacter;
+    const character = view.hud?.look ?? view.result?.character ?? town ?? view.selectedCharacter;
+    const job = run?.job.id ?? character?.job;
+    const skillWindow = view.skillWindow;
+    if (townRead && (townRead.character !== town || performance.now() > townRead.expires)) townRead = null;
+    if (!run && town && skillWindow?.props.job.id === job) {
+      const props = skillWindow.props;
+      const rows = [];
+      for (const row of skillRows(skillWindow.node)) {
+        if (!props.job.skills.includes(row.key)) continue;
+        rows.push(row.key);
+        const name = row.stateNode.querySelector('b')?.textContent?.trim();
+        if (name) seenSkills.set(row.key, { ...seenSkills.get(row.key), name });
+      }
+      const ids = rows.length ? rows : roleSkillIds(props.job, props.spell, props.mounted);
+      townSkillSnapshot = { character: town, ids };
+      if (townRead) {
+        townRead = null;
+        props.onClose();
+      }
+    }
+    if (townSkillSnapshot?.character !== town) townSkillSnapshot = null;
+
+    const options = run?.pick?.options?.filter(option => option.kind === 'skill') ?? [];
+    for (const option of options) seenSkills.set(option.id, option);
+    const ids = run
+      ? [...new Set([...roleSkillIds(run.job, run.spellMode, run.mounted), ...options.map(option => option.id)])]
+      : (townSkillSnapshot?.ids ?? JOB_SKILLS[job] ?? []);
+    const title = job
+      ? [character?.name, JOB_NAMES[job] ?? job].filter(Boolean).join(' · ')
+      : '请先选择角色';
+    if (panel.job.textContent !== title) panel.job.textContent = title;
+    panel.refresh.hidden = !town || Boolean(run);
+    panel.refresh.disabled = !view.skillBar || !!townRead;
+    const state = run ? '已同步本局技能和等级' :
+      townRead ? '正在读取角色技能…' :
+      townSkillSnapshot ? '已读取当前角色的技能' : job ? '职业技能预览' : '';
+    if (panel.skillState.textContent !== state) panel.skillState.textContent = state;
+
     const key = [job, ...ids].join(':');
-    if (key === skillListKey) return;
-    skillListKey = key;
-    activeJob = job;
-    panel.job.textContent = job ? (JOB_NAMES[job] ?? job) : '请先进入角色';
+    if (key !== skillListKey) {
+      skillListKey = key;
+      renderSkills(job, ids);
+    }
+    for (const id of ids) {
+      const row = panel.rows.get(id);
+      const level = run?.skills?.get(id) ?? 0;
+      const max = seenSkills.get(id)?.maxLevel;
+      const label = skillName(id);
+      const levelLabel = run ? 'Lv. ' + level + (max ? '/' + max : '') : '';
+      if (row.name.textContent !== label) row.name.textContent = label;
+      if (row.level.textContent !== levelLabel) row.level.textContent = levelLabel;
+    }
+    return job;
+  }
+
+  function renderSkills(job, ids) {
     panel.skills.replaceChildren();
+    panel.rows.clear();
     if (!ids.length) return;
     const priorities = settings.priorities[job] ??= Object.create(null);
     for (const id of ids) {
       const row = document.createElement('label');
+      const details = document.createElement('span');
       const name = document.createElement('span');
-      name.textContent = SKILL_NAMES[id] ?? id;
+      const level = document.createElement('small');
       const input = document.createElement('input');
+      input.dataset.skillId = id;
       Object.assign(input, { type: 'number', min: '0', max: '999', step: '1', value: priorities[id] ?? 0 });
       input.addEventListener('change', () => {
         priorities[id] = normalizePriority(input.value);
         input.value = priorities[id];
         saveSettings();
       });
-      row.append(name, input);
+      details.append(name, level);
+      row.append(details, input);
       panel.skills.append(row);
+      panel.rows.set(id, { name, level });
     }
   }
 
@@ -688,13 +807,70 @@
     if (!enabled) showStatus('已暂停');
   }
 
+  function makePanelDraggable(host, open, grip) {
+    let position = settings.panelPosition ?? { right: 14, bottom: 14 };
+    let drag;
+    let suppressClick = false;
+    const place = () => {
+      const limit = (offset, space) => Math.max(0, Math.min(offset, space));
+      host.style.right = limit(position.right, innerWidth - host.offsetWidth) + 'px';
+      host.style.bottom = limit(position.bottom, innerHeight - host.offsetHeight) + 'px';
+    };
+    const start = event => {
+      if (drag || !event.isPrimary || event.button !== 0) return;
+      suppressClick = false;
+      const rect = host.getBoundingClientRect();
+      drag = {
+        id: event.pointerId, x: event.clientX, y: event.clientY,
+        right: innerWidth - rect.right, bottom: innerHeight - rect.bottom,
+        moved: false,
+      };
+      event.currentTarget.setPointerCapture(event.pointerId);
+    };
+    const move = event => {
+      if (drag?.id !== event.pointerId) return;
+      const dx = event.clientX - drag.x;
+      const dy = event.clientY - drag.y;
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+      drag.moved = true;
+      event.preventDefault();
+      position = { right: drag.right - dx, bottom: drag.bottom - dy };
+      place();
+    };
+    const finish = event => {
+      if (drag?.id !== event.pointerId) return;
+      if (drag.moved) {
+        suppressClick = event.currentTarget === open;
+        position = { right: parseFloat(host.style.right), bottom: parseFloat(host.style.bottom) };
+        settings.panelPosition = position;
+        saveSettings();
+      }
+      drag = null;
+    };
+    for (const handle of [open, grip]) {
+      handle.addEventListener('pointerdown', start);
+      handle.addEventListener('pointermove', move);
+      for (const event of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+        handle.addEventListener(event, finish);
+      }
+    }
+    window.addEventListener('resize', place);
+    new ResizeObserver(place).observe(host);
+    place();
+    return {
+      isDragging: () => !!drag?.moved,
+      allowsClick: event => !suppressClick || event.detail === 0,
+    };
+  }
+
   function buildPanel() {
     const host = document.createElement('div');
     host.id = 'rof-auto-panel';
     const shadow = host.attachShadow({ mode: 'open' });
     shadow.innerHTML = /* html */ [
       '<style>',
-      ':host{position:fixed;inset:auto 14px 14px auto;z-index:2147483646;color:#e8edf8;',
+      ':host{position:fixed;right:14px;bottom:14px;z-index:2147483646;color:#e8edf8;',
+      'display:flex;flex-direction:column;align-items:flex-end;width:max-content;',
       'font:13px/1.4 system-ui,sans-serif;color-scheme:dark}',
       'button,input{font:inherit} button{border:1px solid #60718d;background:#212d43;color:inherit;',
       'border-radius:6px;padding:5px 10px;cursor:pointer} button.running{background:#214c3a;border-color:#5aac88}',
@@ -702,27 +878,35 @@
       'max-height:calc(100vh - 70px);overflow:auto;background:#142033;border:1px solid #546584;',
       'border-radius:9px;padding:12px;box-shadow:0 8px 30px #0008}',
       'header{display:flex;justify-content:space-between;align-items:center;gap:10px}',
-      'header strong{font-size:14px} p{color:#b5c3da;margin:7px 0 11px}',
+      'header strong{font-size:14px;flex:1} p{color:#b5c3da;margin:7px 0 11px}',
       '.options{display:grid;grid-template-columns:1fr 1fr;gap:6px 3px}',
       '.options label{display:flex;align-items:center;gap:5px} input{accent-color:#8bb4ff}',
       'h2{font-size:13px;margin:12px 0 0;padding-top:9px;border-top:1px solid #46536b}',
-      'h2 + p{font-size:12px;margin:3px 0 7px} .skills label{display:flex;align-items:center;',
+      '.skill-state,.hint{font-size:12px;margin:3px 0 7px} .skill-state:empty,.skills small:empty{display:none}',
+      '.skills label{display:flex;align-items:center;',
       'justify-content:space-between;gap:8px;padding:3px 0} .skills input{width:56px}',
-      '.open{float:right}',
+      '.skills small{display:block;color:#b5c3da} .refresh{margin:4px 0}',
+      '.handle{cursor:grab;touch-action:none;user-select:none}.handle:active{cursor:grabbing}',
       '</style>',
-      '<section hidden><header><strong>RO Forever 助手</strong><button type="button" class="start">启动（F8）</button></header>',
+      '<section hidden><header><strong class="handle">RO Forever 助手</strong><button type="button" class="start">启动（F8）</button></header>',
       '<p class="status" role="status">已暂停</p><div class="options"></div>',
-      '<h2 class="job">请先进入角色</h2><p>技能优先级数字越大越优先。</p><div class="skills"></div></section>',
-      '<button type="button" class="open" aria-expanded="false">RO 助手</button>',
+      '<h2 class="job">请先选择角色</h2><button type="button" class="refresh" hidden>读取当前角色技能</button>',
+      '<p class="skill-state"></p><p class="hint">优先级数字越大越优先。</p><div class="skills"></div></section>',
+      '<button type="button" class="open handle" aria-expanded="false">RO 助手</button>',
     ].join('');
     const open = shadow.querySelector('.open');
     const section = shadow.querySelector('section');
     const start = shadow.querySelector('.start');
-    open.addEventListener('click', () => {
+    const refresh = shadow.querySelector('.refresh');
+    document.body.append(host);
+    const drag = makePanelDraggable(host, open, shadow.querySelector('header .handle'));
+    open.addEventListener('click', event => {
+      if (!drag.allowsClick(event)) return;
       section.hidden = !section.hidden;
       open.setAttribute('aria-expanded', String(!section.hidden));
     });
     start.addEventListener('click', toggleRunning);
+    refresh.addEventListener('click', requestTownSkills);
     const options = shadow.querySelector('.options');
     for (const [key, text] of Object.entries(TOGGLES)) {
       const label = document.createElement('label');
@@ -738,21 +922,24 @@
       options.append(label);
     }
     for (const event of ['keydown', 'keyup']) shadow.addEventListener(event, e => e.stopPropagation());
-    document.body.append(host);
-    return { host, open, start, status: shadow.querySelector('.status'), job: shadow.querySelector('.job'), skills: shadow.querySelector('.skills') };
+    return {
+      host, open, start, refresh, drag, rows: new Map(),
+      status: shadow.querySelector('.status'), job: shadow.querySelector('.job'),
+      skillState: shadow.querySelector('.skill-state'), skills: shadow.querySelector('.skills'),
+    };
   }
 
   function tick() {
     const view = readGame();
     const run = view.hud?.run ?? view.result?.run;
     changeRun(run);
-    showJob(run?.job.id ?? view.character?.job, run?.job.skills);
+    const job = syncRole(view, run);
     if (!enabled) return;
-    if (document.hidden || manualKeys.size || performance.now() < manualUntil) {
+    if (document.hidden || panel.drag.isDragging() || manualKeys.size || performance.now() < manualUntil) {
       setMovement([]);
       return showStatus(document.hidden ? '标签页在后台，已暂停' : '手动操作中');
     }
-    if (!run) return showStatus(activeJob ? '请进入要重复刷的副本' : '等待游戏加载或选择角色');
+    if (!run) return showStatus(job ? '请进入要重复刷的副本' : '等待游戏加载或选择角色');
     const now = performance.now();
     if (run.over) {
       setMovement([]);
@@ -764,7 +951,7 @@
     }
     if (run.pick) {
       setMovement([]);
-      return showStatus(chooseSkill(run, view.pick, now));
+      return showStatus(chooseSkill(run, view.picker, now));
     }
     if (view.engine?.run !== run) {
       setMovement([]);
