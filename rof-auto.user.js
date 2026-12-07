@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Forever 自动助手
 // @namespace    https://github.com/rzj0506/rof-auto
-// @version      1.4.0
+// @version      1.5.0
 // @description  自动重刷副本、按职业选择技能、走位和拾取 RO Forever 掉落。
 // @match        https://ro-forever.com/play/*
 // @run-at       document-idle
@@ -269,7 +269,7 @@
     swordman: '剑士', thief: '盗贼', wizard: '巫师',
   };
   const SETTING_KEY = 'rof-auto.preferences.v1';
-  const VERSION = '1.4.0';
+  const VERSION = '1.5.0';
   const TOGGLES = {
     repeat: '重复刷副本', skills: '自动选技能', rarity: '稀有度优先',
     move: '自动走位', loot: '自动拾取',
@@ -292,6 +292,9 @@
   const PATROL_STEPS = 15;
   const ESCAPE_STEPS = 22;
   const ESCAPE_REPLAN = 1.25;
+  const FIELD_LOOKAHEAD = 2.8;
+  const FIELD_STEP = 1 / 12;
+  const FIELD_TURN_AFTER = 0.25;
   const pickDelay = 550;
 
   let enabled = false;
@@ -1063,8 +1066,170 @@
         pressure += risk.pressure;
         samples.push({ x, z });
       }
-      return { codes, samples, hit, pressure: pressure / samples.length, travelled: Math.hypot(x - run.x, z - run.z) };
+      return { codes, samples, vx, vz, hit, pressure: pressure / samples.length, travelled: Math.hypot(x - run.x, z - run.z) };
     }).filter(move => !move.codes.length || move.travelled > 0.5);
+  }
+
+  function fieldWindows(run) {
+    const windows = [];
+    const magnusTimes = new Map();
+    const sanctuary = run.sanctuaryZone;
+    const fixed = sanctuary && !sanctuary.follow && sanctuary.until > run.t && sanctuary.r > 0 &&
+      separation(run, sanctuary) <= sanctuary.r + run.speed * FIELD_LOOKAHEAD ? sanctuary : null;
+    if (fixed) {
+      const every = fixed.every ?? 0.5;
+      if (every > 0 && Number.isFinite(fixed.next)) {
+        const next = Math.max(0, fixed.next - run.t);
+        for (let at = next; at <= FIELD_LOOKAHEAD && run.t + at < fixed.until; at += every) {
+          windows.push({ at, field: fixed, kind: 'sanctuary' });
+        }
+        // The same zone damages on every tick but only heals at one-second intervals.
+        const healEvery = Math.max(1, Math.round(1 / every));
+        const ticksUntilHeal = (healEvery - ((fixed.tick ?? 0) + 1) % healEvery) % healEvery;
+        const at = next + ticksUntilHeal * every;
+        const missing = run.maxHp - run.hp;
+        if (fixed.heal > 0 && missing >= Math.min(fixed.heal * 0.55, run.maxHp * 0.05) &&
+            at <= FIELD_LOOKAHEAD && run.t + at < fixed.until) {
+          windows.push({ at, field: fixed, kind: 'heal' });
+        }
+      }
+    }
+    let magnusRadius;
+    for (const shot of run.shots ?? []) {
+      if (shot.s?.id !== 'pr_magnus' || !shot.landing) continue;
+      const at = shot.at - run.t;
+      if (!(at >= 0 && at <= FIELD_LOOKAHEAD)) continue;
+      magnusRadius ??= run.radiusOf?.(shot.s) ?? shot.s.radius;
+      const r = magnusRadius * (shot.giant ? Math.SQRT2 : 1);
+      if (!(r > 0) || !(separation(run, shot) <= r + (run.speed + 20) * FIELD_LOOKAHEAD)) continue;
+      const key = `${shot.x},${shot.z},${r}`;
+      if (!magnusTimes.has(key)) magnusTimes.set(key, new Set());
+      const times = magnusTimes.get(key);
+      if (times.has(at)) continue;
+      times.add(at);
+      windows.push({ at, field: { x: shot.x, z: shot.z, r }, kind: 'magnus' });
+    }
+    windows.sort((a, b) => a.at - b.at);
+    return { windows, fixed };
+  }
+
+  function fieldStep(run, point, dx, dz) {
+    const steps = Math.max(1, Math.ceil(Math.max(Math.abs(dx), Math.abs(dz)) / (CELL / 2)));
+    dx /= steps;
+    dz /= steps;
+    for (let step = 0; step < steps; step++) {
+      const x = point.x + dx;
+      if (run.walkable(x, point.z)) point.x = x;
+      const z = point.z + dz;
+      if (run.walkable(point.x, z)) point.z = z;
+    }
+  }
+
+  function fieldPursuers(run) {
+    return run.enemies.filter(enemy => enemy.hp > 0 && enemy.state !== 'die' && !enemy.hidden &&
+      enemy.treasure === undefined
+    ).map(enemy => ({ enemy, distance: separation(run, enemy) })).filter(({ distance }) => distance <= 220)
+      .sort((a, b) => a.distance - b.distance).slice(0, 16).map(({ enemy }) => {
+        const contact = 8 + (enemy.def?.radius ?? 10);
+        return {
+          x: enemy.x, z: enemy.z, contact, reach: Math.max(contact, enemy.def?.reach ?? 0),
+          speed: (enemy.def?.speed ?? 20) * (enemy.haste > 0 ? 1.3 : 1) * (run.slowRate?.(enemy) ?? 1),
+          delay: Math.max(enemy.stun ?? 0, enemy.state === 'walk' ? 0 : enemy.stateT ?? 0),
+        };
+      });
+  }
+
+  function forecastFieldMove(run, move, windows, pursuers, guard, circle) {
+    const hero = { x: run.x, z: run.z };
+    const enemies = pursuers.map(enemy => ({ ...enemy }));
+    const clockwise = circle && ((hero.x - circle.x) * move.vz - (hero.z - circle.z) * move.vx < 0);
+    let elapsed = 0;
+    let clearance = SAFE_MARGIN * 2;
+    const result = { heal: false, sanctuary: 0, magnus: 0, score: 0 };
+    for (const { at, field, kind } of windows) {
+      while (elapsed < at) {
+        const dt = Math.min(FIELD_STEP, at - elapsed);
+        let vx = move.vx, vz = move.vz;
+        if (circle && elapsed >= FIELD_TURN_AFTER) {
+          const x = hero.x - circle.x, z = hero.z - circle.z;
+          const distance = Math.hypot(x, z);
+          const edge = Math.max(0, circle.r - 6);
+          if (distance > edge && distance > 0) {
+            // Look around the inside edge after the current command, with a bias back into the circle.
+            const turn = clockwise ? -1 : 1;
+            const inward = Math.max(0.35, (distance - edge) / 6);
+            const scale = run.speed / (distance * Math.hypot(1, inward));
+            vx = (-z * turn - x * inward) * scale;
+            vz = (x * turn - z * inward) * scale;
+          }
+        }
+        fieldStep(run, hero, vx * dt, vz * dt);
+        if (!guard.patrol(hero)) return result;
+        for (const enemy of enemies) {
+          const dx = hero.x - enemy.x, dz = hero.z - enemy.z;
+          const distance = Math.sqrt(dx * dx + dz * dz);
+          const travel = Math.min(distance - enemy.reach, enemy.speed * Math.min(dt, elapsed + dt - enemy.delay));
+          let gap = distance - enemy.contact;
+          if (travel > 0) {
+            fieldStep(run, enemy, dx / distance * travel, dz / distance * travel);
+            const x = hero.x - enemy.x, z = hero.z - enemy.z;
+            gap = Math.sqrt(x * x + z * z) - enemy.contact;
+          }
+          if (gap <= 1) return result;
+          clearance = Math.min(clearance, gap);
+        }
+        elapsed += dt;
+      }
+      if (kind === 'heal') {
+        const margin = field.r - separation(hero, field);
+        if (margin >= 1) {
+          result.heal = true;
+          result.score += Math.min(0.7, margin * 0.07);
+        }
+        continue;
+      }
+      for (const enemy of enemies) {
+        const margin = field.r - separation(enemy, field);
+        if (margin < 0) continue;
+        const value = (0.65 + Math.min(0.35, margin / 22)) / (1 + at);
+        result[kind] += value;
+        result.score += value * (kind === 'magnus' ? 1 : 0.65);
+      }
+    }
+    result.score += clearance * 0.04;
+    return result;
+  }
+
+  function steerSpellFields(run, moves, guard) {
+    const { windows, fixed } = fieldWindows(run);
+    if (!windows.length) return '';
+    const pursuers = fieldPursuers(run);
+    const heal = windows.find(window => window.kind === 'heal');
+    if (!heal && !pursuers.length) return '';
+    const canCircle = fixed && separation(run, fixed) <= fixed.r + run.speed * FIELD_TURN_AFTER;
+    let best;
+    for (const move of moves) {
+      const moving = move.codes.length > 0;
+      if (move.hit > 0.01 || move.pressure > 0.8 || !move.samples.slice(0, 3).every(guard.patrol)) continue;
+      if (!moving && (!heal || heal.at > 0.22 || move.pressure > 0.04)) continue;
+      if (moving && separation(run, move.samples[0]) < 0.2) continue;
+      for (const circle of moving && canCircle ? [null, fixed] : [null]) {
+        const trial = forecastFieldMove(run, move, windows, pursuers, guard, circle);
+        if (!trial.heal && (!moving || trial.magnus + trial.sanctuary < 0.2)) continue;
+        const direction = move.codes.join(',');
+        const score = trial.score - move.pressure * 3 +
+          (direction && direction === lastDirection ? 0.18 : 0);
+        const priority = trial.heal ? (moving ? 2 : 1) : 0;
+        if (best && (priority < best.priority || (priority === best.priority && score <= best.score))) continue;
+        best = { ...trial, move, score, priority };
+      }
+    }
+    if (!best) return '';
+    lastDirection = best.move.codes.join(',');
+    setMovement(best.move.codes);
+    if (best.heal) return best.magnus > 0 ? '利用圣域治疗和大驱魔伤害' : '在下一次治疗前进入圣域';
+    if (best.magnus && best.sanctuary) return '引怪进入大驱魔和圣域';
+    return best.magnus ? '引怪进入大驱魔' : '引怪进入圣域';
   }
 
   function patrolWaypoint(run, desired, dangerAt, guard) {
@@ -1174,6 +1339,14 @@
       const waypoint = escapeWaypoint(run, dangerAt, stalled);
       if (waypoint && steer(run, moves, waypoint, 'escape-route')) {
         return retreat && !urgent ? '退路有风险，提前撤离' : '正在脱困，向开阔处移动';
+      }
+    }
+    if (settings.move && !canEnterPortal && !cramped && !urgent && !stalled) {
+      const fieldStatus = steerSpellFields(run, moves, guard);
+      if (fieldStatus) {
+        lootPlan = null;
+        patrolPlan = null;
+        return fieldStatus;
       }
     }
     const canLoot = settings.loot && run.drops.length > 0 && !canEnterPortal;
