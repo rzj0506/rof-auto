@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Forever 自动助手
 // @namespace    https://github.com/rzj0506/rof-auto
-// @version      1.3.0
+// @version      1.4.0
 // @description  自动重刷副本、按职业选择技能、走位和拾取 RO Forever 掉落。
 // @match        https://ro-forever.com/play/*
 // @run-at       document-idle
@@ -269,7 +269,7 @@
     swordman: '剑士', thief: '盗贼', wizard: '巫师',
   };
   const SETTING_KEY = 'rof-auto.preferences.v1';
-  const VERSION = '1.3.0';
+  const VERSION = '1.4.0';
   const TOGGLES = {
     repeat: '重复刷副本', skills: '自动选技能', rarity: '稀有度优先',
     move: '自动走位', loot: '自动拾取',
@@ -286,6 +286,10 @@
   const TICK_MS = 65;
   const LOOKAHEAD = 0.75;
   const SAFE_MARGIN = 8;
+  const OPEN_CLEARANCE = 4;
+  const BRANCH_DEPTH = 3;
+  const GATE_SEARCH_STEPS = 36;
+  const PATROL_STEPS = 15;
   const ESCAPE_STEPS = 22;
   const ESCAPE_REPLAN = 1.25;
   const pickDelay = 550;
@@ -297,6 +301,8 @@
   let townRead;
   let anchor;
   let routes;
+  let terrain;
+  let patrolPlan;
   let escapePlan;
   let lootPlan;
   let lootScanAfter = 0;
@@ -408,6 +414,7 @@
     activeRun = run;
     anchor = run ? { x: run.x, z: run.z, gat: run.gat } : null;
     routes = null;
+    patrolPlan = null;
     escapePlan = null;
     lootPlan = null;
     lootScanAfter = 0;
@@ -428,17 +435,19 @@
     return tier === 2 ? 2 : 0;
   }
 
+  function canUpgradeSkill(run, option) {
+    if (option.kind !== 'skill' || !isGameId(option.id)) return false;
+    const current = Math.max(option.level ?? 0, run.skills?.get(option.id) ?? 0);
+    return Number.isFinite(option.maxLevel) && current < option.maxLevel;
+  }
+
   function bestSkill(run) {
     const priorities = settings.priorities[run.job.id] ?? {};
     const order = new Map((run.job.skills ?? JOB_SKILLS[run.job.id] ?? []).map((id, index) => [id, index]));
     const candidates = run.pick.options.map((option, index) => ({
       option, index, priority: priorities[option.id] ?? 0, rarity: rankOption(option),
     }));
-    return candidates.filter(({ option }) => {
-      if (option.kind !== 'skill' || !isGameId(option.id)) return false;
-      const current = Math.max(option.level ?? 0, run.skills?.get(option.id) ?? 0);
-      return Number.isFinite(option.maxLevel) && current < option.maxLevel;
-    }).sort((a, b) =>
+    return candidates.filter(({ option, priority }) => priority > 0 && canUpgradeSkill(run, option)).sort((a, b) =>
       (settings.rarity ? b.rarity - a.rarity : 0) ||
       b.priority - a.priority ||
       (order.get(a.option.id) ?? order.size) - (order.get(b.option.id) ?? order.size) ||
@@ -499,6 +508,9 @@
     if (now - run.pickShownAt < pickDelay) return '等待技能面板';
     const best = bestSkill(run);
     const pickupOnly = pick.options.length && pick.options.every(option => option.kind === 'pickup');
+    if (!best && !pickupOnly && pick.options.some(option => canUpgradeSkill(run, option))) {
+      return '本次可升级技能均设为 0，等待手动选择';
+    }
     if (!best && !pickupOnly && !(run.rerolls > 0)) return '可选技能已满级，等待手动处理';
     if (pickAttempt?.pick === pick && now - pickAttempt.at < 900) return '等待技能选择生效';
     pickAttempt = { pick, at: now };
@@ -572,6 +584,153 @@
     return { cell, x: (cell % grid.w + 0.5) * CELL, z: -(Math.floor(cell / grid.w) + 0.5) * CELL };
   }
 
+  function singleGate(grid, gates) {
+    if (!gates.size) return false;
+    const first = gates.values().next().value;
+    const seen = new Set([first]);
+    const adjacent = [first];
+    for (let i = 0; i < adjacent.length; i++) {
+      const col = adjacent[i] % grid.w;
+      const row = Math.floor(adjacent[i] / grid.w);
+      // Adjacent squares across the same mouth count as one exit.
+      for (let z = Math.max(0, row - 2); z <= Math.min(grid.h - 1, row + 2); z++) {
+        for (let x = Math.max(0, col - 2); x <= Math.min(grid.w - 1, col + 2); x++) {
+          const cell = z * grid.w + x;
+          if (gates.has(cell) && !seen.has(cell)) {
+            seen.add(cell);
+            adjacent.push(cell);
+          }
+        }
+      }
+    }
+    return seen.size === gates.size;
+  }
+
+  function mapRetreatTerrain(grid) {
+    if (terrain?.grid === grid) return terrain;
+    const { w, h, walk } = grid;
+    const size = w * h;
+    const clearance = new Uint8Array(size);
+    for (let cell = 0; cell < size; cell++) {
+      if (!walk[cell]) continue;
+      const left = cell % w > 0 ? clearance[cell - 1] : 0;
+      const above = cell >= w ? clearance[cell - w] : 0;
+      clearance[cell] = 1 + Math.min(OPEN_CLEARANCE - 1, left, above);
+    }
+    const depth = new Int32Array(size).fill(-1);
+    const queue = [];
+    for (let cell = size - 1; cell >= 0; cell--) {
+      if (!walk[cell]) continue;
+      const right = cell % w < w - 1 ? clearance[cell + 1] : 0;
+      const below = cell + w < size ? clearance[cell + w] : 0;
+      clearance[cell] = Math.min(clearance[cell], 1 + right, 1 + below);
+      if (clearance[cell] >= OPEN_CLEARANCE) {
+        depth[cell] = 0;
+        queue.push(cell);
+      }
+    }
+    // Distance along the actual floor to a tile with room to move sideways.
+    for (let i = 0; i < queue.length; i++) {
+      const cell = queue[i];
+      for (const next of cellNeighbors(grid, cell)) {
+        if (!walk[next] || depth[next] !== -1) continue;
+        depth[next] = depth[cell] + 1;
+        queue.push(next);
+      }
+    }
+    const ids = new Int32Array(size);
+    const branches = [null];
+    for (let cell = 0; cell < size; cell++) {
+      if (depth[cell] < BRANCH_DEPTH || ids[cell]) continue;
+      const id = branches.length;
+      const area = [cell];
+      const gates = new Set();
+      ids[cell] = id;
+      for (let i = 0; i < area.length; i++) {
+        for (const next of cellNeighbors(grid, area[i])) {
+          if (depth[next] === BRANCH_DEPTH - 1) {
+            gates.add(next);
+          } else if (depth[next] >= BRANCH_DEPTH && !ids[next]) {
+            ids[next] = id;
+            area.push(next);
+          }
+        }
+      }
+      branches.push(singleGate(grid, gates) ? { id, gates } : null);
+    }
+    terrain = { grid, depth, ids, branches, gateRoutes: new Map() };
+    return terrain;
+  }
+
+  function routesFromGate(ground, branch) {
+    const { grid, gateRoutes } = ground;
+    if (gateRoutes.has(branch.id)) return gateRoutes.get(branch.id);
+    const queue = Array.from(branch.gates);
+    const distances = new Map(queue.map(cell => [cell, 0]));
+    for (let i = 0; i < queue.length; i++) {
+      const cell = queue[i];
+      const steps = distances.get(cell);
+      if (steps >= GATE_SEARCH_STEPS) continue;
+      for (const next of cellNeighbors(grid, cell)) {
+        if (!grid.walk[next] || distances.has(next)) continue;
+        distances.set(next, steps + 1);
+        queue.push(next);
+      }
+    }
+    if (gateRoutes.size >= 6) gateRoutes.delete(gateRoutes.keys().next().value);
+    gateRoutes.set(branch.id, distances);
+    return distances;
+  }
+
+  function retreatGuard(run) {
+    const ground = mapRetreatTerrain(run.gat);
+    const cellAt = point => run.cellOf(point.x, point.z);
+    const start = cellAt(run);
+    const current = ground.branches[ground.ids[start]];
+    const speed = Math.max(1, run.speed);
+    const buffer = run.speedUp > 1 ? 1.05 : 0.8;
+    const threatTimes = new Map();
+    const activeEnemies = [];
+    for (const enemy of run.enemies) {
+      if (enemy.hp <= 0 || enemy.state === 'die' || enemy.treasure !== undefined) continue;
+      activeEnemies.push(enemy);
+    }
+    const closingTime = branch => {
+      if (!activeEnemies.length) return Infinity;
+      if (threatTimes.has(branch.id)) return threatTimes.get(branch.id);
+      const distances = routesFromGate(ground, branch);
+      let time = Infinity;
+      for (const enemy of activeEnemies) {
+        const steps = distances.get(cellAt(enemy));
+        if (steps === undefined) continue;
+        const reach = 8 + (enemy.def?.radius ?? 10);
+        const gap = Math.max(0, steps * CELL * 0.8 - reach);
+        const enemySpeed = (enemy.def?.speed ?? 20) * (enemy.haste > 0 ? 1.3 : 1);
+        if (gap && enemySpeed <= 0) continue;
+        time = Math.min(time, gap / Math.max(1, enemySpeed) + Math.max(0, enemy.stun ?? 0));
+      }
+      threatTimes.set(branch.id, time);
+      return time;
+    };
+    const canReturn = (cell, approachTime) => {
+      const branch = ground.branches[ground.ids[cell]];
+      if (!branch) return true;
+      const returnTime = (ground.depth[cell] - BRANCH_DEPTH + 1) * CELL / speed;
+      return closingTime(branch) > approachTime + returnTime + buffer;
+    };
+    return {
+      retreat: !!current && !canReturn(start, 0),
+      patrol: point => {
+        const cell = cellAt(point);
+        const branch = ground.branches[ground.ids[cell]];
+        return !branch || (branch === current && ground.depth[cell] <= ground.depth[start]);
+      },
+      pocket: point => !!ground.branches[ground.ids[cellAt(point)]],
+      depth: point => ground.depth[cellAt(point)] ?? -1,
+      pickup: (point, length) => canReturn(point.cell ?? cellAt(point), length / speed),
+    };
+  }
+
   function routeFromHero(run, limit = ROUTE_RADIUS) {
     const grid = run.gat;
     const { w, h, walk } = grid;
@@ -599,6 +758,14 @@
   function firstWaypoint(run, target, path) {
     if (clearPath(run, run, target) || !path) return target;
     return cellPoint(run.gat, path.first);
+  }
+
+  function routePoints(paths, target) {
+    const path = [];
+    for (let cell = target; cell !== paths.start; cell = paths.cells.get(cell).previous) {
+      path.push(cellPoint(paths.grid, cell));
+    }
+    return path.reverse();
   }
 
   function openExits(run, point) {
@@ -781,7 +948,7 @@
     return run.pickupRange + (drop.pickup === 'dead' || drop.pickup === 'bloody' ? 0 : LOOT_MAGNET_RANGE);
   }
 
-  function lootApproach(run, paths, drop, radius, dangerAt) {
+  function lootApproach(run, paths, drop, radius, dangerAt, guard) {
     const { w, h } = paths.grid;
     // Drops can be on a blocked tile. Aim inside the game's pickup or attraction radius.
     const margin = Math.min(4, radius * 0.15);
@@ -801,6 +968,7 @@
         const gap = separation(point, drop);
         if (gap > reach) continue;
         const length = Math.max(route.length * CELL, separation(run, point));
+        if (!guard.pickup(point, length)) continue;
         const risk = dangerAt(point.x, point.z, Math.min(LOOKAHEAD, length / Math.max(1, run.speed)));
         if (risk.hit > 0 || risk.pressure > 1) continue;
         const cost = length + risk.pressure * 22 + gap * 0.1;
@@ -812,7 +980,7 @@
     return chosen;
   }
 
-  function findLoot(run, dangerAt) {
+  function findLoot(run, dangerAt, guard) {
     const candidates = [];
     for (const drop of run.drops) {
       const weight = lootWeight(run, drop);
@@ -827,7 +995,7 @@
     let chosen;
     let bestScore = -Infinity;
     for (const { drop, radius, weight } of candidates) {
-      const approach = lootApproach(run, paths, drop, radius, dangerAt);
+      const approach = lootApproach(run, paths, drop, radius, dangerAt, guard);
       if (!approach) continue;
       const score = weight + Math.min(25, (drop.t ?? 0) * 0.45) - approach.cost * 0.55;
       if (score <= bestScore) continue;
@@ -835,32 +1003,33 @@
       chosen = { drop, approach: approach.point, grid: paths.grid };
     }
     if (!chosen) return null;
-    const path = [];
-    for (let cell = chosen.approach.cell; cell !== paths.start; cell = paths.cells.get(cell).previous) {
-      path.push(cellPoint(paths.grid, cell));
-    }
-    chosen.path = path.reverse();
+    chosen.path = routePoints(paths, chosen.approach.cell);
     return chosen;
   }
 
-  function pursueLoot(run, moves, dangerAt, stalled) {
+  function pursueLoot(run, moves, dangerAt, guard, stalled) {
     if (lootPlan && (lootPlan.grid !== run.gat || !run.drops.includes(lootPlan.drop) || lootPlan.drop.pulled ||
         separation(run, lootPlan.drop) < lootRadius(run, lootPlan.drop) - 1)) lootPlan = null;
-    if (lootPlan && stalled) {
-      deferredLoot.set(lootPlan.drop, run.t + 0.65);
-      lootPlan = null;
+    if (lootPlan) {
+      const [next] = lootPlan.path;
+      const remaining = next ? separation(run, next) + (lootPlan.path.length - 1) * CELL :
+        separation(run, lootPlan.approach);
+      if (stalled || !guard.pickup(lootPlan.approach, remaining)) {
+        deferredLoot.set(lootPlan.drop, run.t + 0.65);
+        lootPlan = null;
+      }
     }
     for (let attempt = 0; attempt < 2; attempt++) {
       if (!lootPlan) {
         if (run.t < lootScanAfter) return false;
-        lootPlan = findLoot(run, dangerAt);
+        lootPlan = findLoot(run, dangerAt, guard);
         if (!lootPlan) {
           lootScanAfter = run.t + 0.34;
           return false;
         }
       }
       const waypoint = nextRoutePoint(run, lootPlan.path) ?? lootPlan.approach;
-      if (clearPath(run, run, waypoint) && steer(run, moves, waypoint, 'loot')) return true;
+      if (clearPath(run, run, waypoint) && steer(run, moves, waypoint, 'loot', guard)) return true;
       deferredLoot.set(lootPlan.drop, run.t + 0.65);
       lootPlan = null;
     }
@@ -898,16 +1067,52 @@
     }).filter(move => !move.codes.length || move.travelled > 0.5);
   }
 
-  function steer(run, moves, goal, mode) {
+  function patrolWaypoint(run, desired, dangerAt, guard) {
+    if (!guard.pocket(desired) && clearPath(run, run, desired) && !patrolPlan) return desired;
+    if (patrolPlan?.grid === run.gat && run.t - patrolPlan.started < 1.6) {
+      const next = nextRoutePoint(run, patrolPlan.path);
+      if (next && clearPath(run, run, next)) return next;
+    }
+    patrolPlan = null;
+    const paths = routeFromHero(run, PATROL_STEPS);
+    const startsInPocket = guard.pocket(run);
+    const startDepth = startsInPocket ? guard.depth(run) : 0;
+    let target;
+    let best = -Infinity;
+    for (const [cell, route] of paths.cells) {
+      if (route.length < 4 || route.length > PATROL_STEPS) continue;
+      const point = cellPoint(paths.grid, cell);
+      const inPocket = guard.pocket(point);
+      const progressToExit = startsInPocket ? startDepth - guard.depth(point) : 0;
+      if (inPocket && progressToExit <= 0) continue;
+      const risk = dangerAt(point.x, point.z, LOOKAHEAD);
+      if (risk.hit > 0) continue;
+      const score = openExits(run, point) * 5 + Math.min(route.length, 9) * 2 -
+        separation(point, desired) * 0.38 - risk.pressure * 18 + Math.max(0, progressToExit) * 4 -
+        (inPocket ? 8 : 0);
+      if (score <= best) continue;
+      target = point;
+      best = score;
+    }
+    if (!target) return desired;
+    patrolPlan = { grid: run.gat, path: routePoints(paths, target.cell), started: run.t };
+    return nextRoutePoint(run, patrolPlan.path) ?? target;
+  }
+
+  function steer(run, moves, goal, mode, guard) {
     const distance = goal ? separation(run, goal) : 0;
+    const patrolling = mode === 'roam' || mode === 'patrol';
     let best;
     let bestScore = -Infinity;
     for (const move of moves) {
       const escaping = mode === 'escape' || mode === 'escape-route';
       if (escaping && (!move.codes.length || separation(run, move.samples[0]) < 0.2)) continue;
-      const samples = mode === 'escape-route' || mode === 'loot' ? move.samples.slice(0, 3) : move.samples;
+      const shortStep = mode === 'escape-route' || mode === 'loot' || mode === 'patrol';
+      const samples = shortStep ? move.samples.slice(0, 3) : move.samples;
       const progress = goal ? distance - Math.min(...samples.map(point => separation(point, goal))) : 0;
       if (mode === 'loot' && (!move.codes.length || progress <= 0.25 || move.hit > 0.01 || move.pressure > 1.2)) continue;
+      if (patrolling && !samples.every(guard.patrol)) continue;
+      if (mode === 'loot' && !samples.every(point => guard.pickup(point, separation(run, point)))) continue;
       const direction = move.codes.join(',');
       const continuity = direction === lastDirection && direction ? 0.5 : 0;
       let score;
@@ -916,9 +1121,10 @@
         score = progress * 7 - Math.min(30, move.hit) * 0.08 - move.pressure * 0.5 + continuity;
         if (score <= bestScore) continue;
       } else {
-        const open = escaping || mode === 'roam' ? openExits(run, samples.at(-1)) : 0;
+        const open = escaping || patrolling ? openExits(run, samples.at(-1)) : 0;
         score = progress * (escaping ? 0.1 : 1.5) - move.pressure * 22 +
           move.travelled * 0.06 + continuity + open * (escaping ? 2 : 0.6);
+        if (mode === 'escape' && !guard.patrol(samples.at(-1))) score -= 12;
         // Outside a committed escape route, projected contact outranks a destination.
         if (best && (move.hit > best.hit + 0.01 ||
             (Math.abs(move.hit - best.hit) <= 0.01 && score <= bestScore))) continue;
@@ -936,6 +1142,7 @@
     const canEnterPortal = run.portal && (settings.repeat || settings.move);
     if (!settings.move && !settings.loot && !canEnterPortal) {
       lootPlan = null;
+      patrolPlan = null;
       setMovement([]);
       return '副本进行中';
     }
@@ -947,27 +1154,37 @@
     if (anchor?.gat !== run.gat) {
       anchor = { x: run.x, z: run.z, gat: run.gat };
       lootPlan = null;
+      patrolPlan = null;
       lootScanAfter = 0;
     }
     const dangerAt = dangerSampler(run);
     const moves = sampleMovement(run, engine.cam.yaw, dangerAt);
+    const guard = retreatGuard(run);
     const staying = moves[0];
     const angle = run.t * 0.19;
     const goal = { x: anchor.x + Math.cos(angle) * 64, z: anchor.z + Math.sin(angle) * 64 };
     const urgent = staying?.hit > 0 || staying?.pressure > 0.8;
     const stalled = (settings.move || lootPlan) && movementStalled(run);
-    const cramped = settings.move && (escapePlan || urgent || stalled) && openExits(run, run) < 4;
+    const retreat = settings.move && guard.retreat;
+    const cramped = settings.move && (retreat || ((escapePlan || urgent || stalled) && openExits(run, run) < 4));
     if (!cramped) escapePlan = null;
     if (cramped) {
       lootPlan = null;
+      patrolPlan = null;
       const waypoint = escapeWaypoint(run, dangerAt, stalled);
-      if (waypoint && steer(run, moves, waypoint, 'escape-route')) return '正在脱困，向开阔处移动';
+      if (waypoint && steer(run, moves, waypoint, 'escape-route')) {
+        return retreat && !urgent ? '退路有风险，提前撤离' : '正在脱困，向开阔处移动';
+      }
     }
     const canLoot = settings.loot && run.drops.length > 0 && !canEnterPortal;
     if (!canLoot) lootPlan = null;
-    if (canLoot && !cramped && pursueLoot(run, moves, dangerAt, stalled)) return '沿安全路线拾取掉落';
-    if (settings.move && (urgent || stalled)) {
-      steer(run, moves, goal, 'escape');
+    if (canLoot && !cramped && pursueLoot(run, moves, dangerAt, guard, stalled)) {
+      patrolPlan = null;
+      return '沿安全路线拾取掉落';
+    }
+    if (settings.move && (urgent || stalled || retreat)) {
+      patrolPlan = null;
+      steer(run, moves, goal, 'escape', guard);
       return '避开怪物和攻击';
     }
     if (canEnterPortal) {
@@ -980,7 +1197,8 @@
       setMovement([]);
       return '等待可拾取的掉落';
     }
-    steer(run, moves, goal, 'roam');
+    const waypoint = patrolWaypoint(run, goal, dangerAt, guard);
+    steer(run, moves, waypoint, patrolPlan ? 'patrol' : 'roam', guard);
     return '自动走位中';
   }
 
@@ -1194,7 +1412,7 @@
       '<button type="button" class="start">启动（F8）</button></header>',
       '<p class="status" role="status">已暂停</p><p class="last-pick"></p><div class="options"></div>',
       '<h2 class="job">请先选择角色</h2><button type="button" class="refresh" hidden>读取当前角色技能</button>',
-      '<p class="skill-state"></p><p class="hint">优先级数字越大越优先。</p><div class="skills"></div></section>',
+      '<p class="skill-state"></p><p class="hint">0 跳过。正数越大越优先。</p><div class="skills"></div></section>',
       '<button type="button" class="open handle" aria-expanded="false">RO 助手</button>',
     ].join('');
     const open = shadow.querySelector('.open');
