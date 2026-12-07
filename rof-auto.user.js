@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Forever 自动助手
 // @namespace    https://github.com/rzj0506/rof-auto
-// @version      1.2.1
+// @version      1.3.0
 // @description  自动重刷副本、按职业选择技能、走位和拾取 RO Forever 掉落。
 // @match        https://ro-forever.com/play/*
 // @run-at       document-idle
@@ -269,7 +269,7 @@
     swordman: '剑士', thief: '盗贼', wizard: '巫师',
   };
   const SETTING_KEY = 'rof-auto.preferences.v1';
-  const VERSION = '1.2.1';
+  const VERSION = '1.3.0';
   const TOGGLES = {
     repeat: '重复刷副本', skills: '自动选技能', rarity: '稀有度优先',
     move: '自动走位', loot: '自动拾取',
@@ -281,6 +281,8 @@
   const settings = loadSettings();
   const CELL = 5;
   const ROUTE_RADIUS = 38;
+  const LOOT_ROUTE_RADIUS = 64;
+  const LOOT_MAGNET_RANGE = 40;
   const TICK_MS = 65;
   const LOOKAHEAD = 0.75;
   const SAFE_MARGIN = 8;
@@ -296,6 +298,9 @@
   let anchor;
   let routes;
   let escapePlan;
+  let lootPlan;
+  let lootScanAfter = 0;
+  let deferredLoot = new WeakMap();
   let motionProbe;
   let enemyMotion = new WeakMap();
   let pickAttempt;
@@ -404,6 +409,9 @@
     anchor = run ? { x: run.x, z: run.z, gat: run.gat } : null;
     routes = null;
     escapePlan = null;
+    lootPlan = null;
+    lootScanAfter = 0;
+    deferredLoot = new WeakMap();
     motionProbe = null;
     enemyMotion = new WeakMap();
     pickAttempt = null;
@@ -564,11 +572,11 @@
     return { cell, x: (cell % grid.w + 0.5) * CELL, z: -(Math.floor(cell / grid.w) + 0.5) * CELL };
   }
 
-  function routeFromHero(run) {
+  function routeFromHero(run, limit = ROUTE_RADIUS) {
     const grid = run.gat;
     const { w, h, walk } = grid;
     const start = run.cellOf(run.x, run.z);
-    if (routes?.grid === grid && routes.start === start) return routes;
+    if (routes?.grid === grid && routes.start === start && routes.limit >= limit) return routes;
     const cells = new Map();
     if (start >= 0) {
       const queue = [start];
@@ -576,15 +584,15 @@
       for (let i = 0; i < queue.length; i++) {
         const cell = queue[i];
         const path = cells.get(cell);
-        if (path.length >= ROUTE_RADIUS) continue;
+        if (path.length >= limit) continue;
         for (const next of cellNeighbors(grid, cell)) {
           if (next < 0 || next >= w * h || !walk[next] || cells.has(next)) continue;
-          cells.set(next, { length: path.length + 1, first: i === 0 ? next : path.first });
+          cells.set(next, { length: path.length + 1, first: i === 0 ? next : path.first, previous: cell });
           queue.push(next);
         }
       }
     }
-    routes = { grid, start, cells };
+    routes = { grid, start, cells, limit };
     return routes;
   }
 
@@ -646,24 +654,28 @@
   }
 
   function escapeWaypoint(run, dangerAt, stalled) {
-    const current = run.cellOf(run.x, run.z);
     if (escapePlan?.grid !== run.gat || stalled || run.t - escapePlan.started >= ESCAPE_REPLAN) {
       const blockedCell = stalled ? escapePlan?.path[0]?.cell : undefined;
       escapePlan = { grid: run.gat, path: findEscapePath(run, dangerAt, blockedCell), started: run.t };
     }
-    const path = escapePlan.path;
+    const goal = nextRoutePoint(run, escapePlan.path);
+    if (!goal) escapePlan = null;
+    return goal;
+  }
+
+  function nextRoutePoint(run, path) {
+    const current = run.cellOf(run.x, run.z);
     const reached = path.findIndex(point => point.cell === current);
     if (reached >= 0) path.splice(0, reached + 1);
-    if (!path.length) {
-      escapePlan = null;
-      return null;
-    }
-    let goal = path[0];
-    for (const point of path) {
+    let visible = 0;
+    for (let index = 0; index < path.length; index++) {
+      const point = path[index];
       if (separation(run, point) > 18 || !clearPath(run, run, point)) break;
-      goal = point;
+      visible = index;
     }
-    return goal;
+    // A character approaching at an angle can pass beside earlier tile centers.
+    if (visible) path.splice(0, visible);
+    return path[0];
   }
 
   function movementStalled(run) {
@@ -756,30 +768,103 @@
     if (drop.kind === 'loot') return drop.gain?.kind === 'card' ? 145 : 118;
     if (drop.kind === 'potion') return run.hp < run.maxHp * 0.85 ? 132 : 24;
     if (drop.kind === 'spPotion') return run.sp < run.maxSp * 0.75 ? 104 : 22;
-    if (drop.kind === 'zeny') return 47;
+    if (drop.kind === 'zeny') return 47 + Math.min(24, Math.sqrt(Math.max(0, drop.amount ?? 0)));
     if (drop.kind !== 'pickup') return 0;
+    if (drop.pickup === 'greed') return 172;
+    if (drop.pickup === 'album') return 145;
     if (drop.pickup === 'purple' || drop.pickup === 'blue' || drop.pickup === 'gift') return 106;
     if (drop.pickup === 'dead' || drop.pickup === 'bloody') return 28;
     return 70;
   }
 
-  function findLoot(run, paths, dangerAt) {
+  function lootRadius(run, drop) {
+    return run.pickupRange + (drop.pickup === 'dead' || drop.pickup === 'bloody' ? 0 : LOOT_MAGNET_RANGE);
+  }
+
+  function lootApproach(run, paths, drop, radius, dangerAt) {
+    const { w, h } = paths.grid;
+    // Drops can be on a blocked tile. Aim inside the game's pickup or attraction radius.
+    const margin = Math.min(4, radius * 0.15);
+    const reach = radius - margin;
+    const left = Math.max(0, Math.floor((drop.x - reach) / CELL));
+    const right = Math.min(w - 1, Math.floor((drop.x + reach) / CELL));
+    const top = Math.max(0, Math.floor((-drop.z - reach) / CELL));
+    const bottom = Math.min(h - 1, Math.floor((-drop.z + reach) / CELL));
     let chosen;
-    let bestScore = -Infinity;
-    for (const drop of run.drops) {
-      const weight = lootWeight(run, drop);
-      const distance = separation(run, drop);
-      if (!weight || distance <= run.pickupRange || distance > 120) continue;
-      const path = paths.cells.get(run.cellOf(drop.x, drop.z));
-      if (!path) continue;
-      const risk = dangerAt(drop.x, drop.z, Math.min(LOOKAHEAD, distance / Math.max(1, run.speed)));
-      if (risk.hit > 0 || risk.pressure > 0.8) continue;
-      const score = weight - Math.max(path.length * CELL, distance) * 0.75 - risk.pressure * 35;
-      if (score <= bestScore) continue;
-      bestScore = score;
-      chosen = { target: drop, path };
+    let best = Infinity;
+    for (let row = top; row <= bottom; row++) {
+      for (let col = left; col <= right; col++) {
+        const cell = row * w + col;
+        const route = paths.cells.get(cell);
+        if (!route || route.length * CELL > best) continue;
+        const point = cellPoint(paths.grid, cell);
+        const gap = separation(point, drop);
+        if (gap > reach) continue;
+        const length = Math.max(route.length * CELL, separation(run, point));
+        const risk = dangerAt(point.x, point.z, Math.min(LOOKAHEAD, length / Math.max(1, run.speed)));
+        if (risk.hit > 0 || risk.pressure > 1) continue;
+        const cost = length + risk.pressure * 22 + gap * 0.1;
+        if (cost >= best) continue;
+        best = cost;
+        chosen = { point, cost };
+      }
     }
     return chosen;
+  }
+
+  function findLoot(run, dangerAt) {
+    const candidates = [];
+    for (const drop of run.drops) {
+      const weight = lootWeight(run, drop);
+      if (!weight || (deferredLoot.get(drop) ?? 0) > run.t) continue;
+      const distance = separation(run, drop);
+      const radius = lootRadius(run, drop);
+      if (distance < radius - 1 || distance > LOOT_ROUTE_RADIUS * CELL + radius) continue;
+      candidates.push({ drop, radius, weight });
+    }
+    if (!candidates.length) return null;
+    const paths = routeFromHero(run, LOOT_ROUTE_RADIUS);
+    let chosen;
+    let bestScore = -Infinity;
+    for (const { drop, radius, weight } of candidates) {
+      const approach = lootApproach(run, paths, drop, radius, dangerAt);
+      if (!approach) continue;
+      const score = weight + Math.min(25, (drop.t ?? 0) * 0.45) - approach.cost * 0.55;
+      if (score <= bestScore) continue;
+      bestScore = score;
+      chosen = { drop, approach: approach.point, grid: paths.grid };
+    }
+    if (!chosen) return null;
+    const path = [];
+    for (let cell = chosen.approach.cell; cell !== paths.start; cell = paths.cells.get(cell).previous) {
+      path.push(cellPoint(paths.grid, cell));
+    }
+    chosen.path = path.reverse();
+    return chosen;
+  }
+
+  function pursueLoot(run, moves, dangerAt, stalled) {
+    if (lootPlan && (lootPlan.grid !== run.gat || !run.drops.includes(lootPlan.drop) || lootPlan.drop.pulled ||
+        separation(run, lootPlan.drop) < lootRadius(run, lootPlan.drop) - 1)) lootPlan = null;
+    if (lootPlan && stalled) {
+      deferredLoot.set(lootPlan.drop, run.t + 0.65);
+      lootPlan = null;
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!lootPlan) {
+        if (run.t < lootScanAfter) return false;
+        lootPlan = findLoot(run, dangerAt);
+        if (!lootPlan) {
+          lootScanAfter = run.t + 0.34;
+          return false;
+        }
+      }
+      const waypoint = nextRoutePoint(run, lootPlan.path) ?? lootPlan.approach;
+      if (clearPath(run, run, waypoint) && steer(run, moves, waypoint, 'loot')) return true;
+      deferredLoot.set(lootPlan.drop, run.t + 0.65);
+      lootPlan = null;
+    }
+    return false;
   }
 
   function sampleMovement(run, yaw, dangerAt) {
@@ -820,9 +905,9 @@
     for (const move of moves) {
       const escaping = mode === 'escape' || mode === 'escape-route';
       if (escaping && (!move.codes.length || separation(run, move.samples[0]) < 0.2)) continue;
-      const samples = mode === 'escape-route' ? move.samples.slice(0, 3) : move.samples;
+      const samples = mode === 'escape-route' || mode === 'loot' ? move.samples.slice(0, 3) : move.samples;
       const progress = goal ? distance - Math.min(...samples.map(point => separation(point, goal))) : 0;
-      if (mode === 'loot' && move.codes.length && progress <= 0.5) continue;
+      if (mode === 'loot' && (!move.codes.length || progress <= 0.25 || move.hit > 0.01 || move.pressure > 1.2)) continue;
       const direction = move.codes.join(',');
       const continuity = direction === lastDirection && direction ? 0.5 : 0;
       let score;
@@ -850,6 +935,7 @@
   function moveInRun(run, engine) {
     const canEnterPortal = run.portal && (settings.repeat || settings.move);
     if (!settings.move && !settings.loot && !canEnterPortal) {
+      lootPlan = null;
       setMovement([]);
       return '副本进行中';
     }
@@ -858,34 +944,37 @@
       setMovement([]);
       return '等待地图数据';
     }
-    if (anchor?.gat !== run.gat) anchor = { x: run.x, z: run.z, gat: run.gat };
+    if (anchor?.gat !== run.gat) {
+      anchor = { x: run.x, z: run.z, gat: run.gat };
+      lootPlan = null;
+      lootScanAfter = 0;
+    }
     const dangerAt = dangerSampler(run);
     const moves = sampleMovement(run, engine.cam.yaw, dangerAt);
     const staying = moves[0];
     const angle = run.t * 0.19;
     const goal = { x: anchor.x + Math.cos(angle) * 64, z: anchor.z + Math.sin(angle) * 64 };
     const urgent = staying?.hit > 0 || staying?.pressure > 0.8;
-    const stalled = settings.move && movementStalled(run);
+    const stalled = (settings.move || lootPlan) && movementStalled(run);
     const cramped = settings.move && (escapePlan || urgent || stalled) && openExits(run, run) < 4;
     if (!cramped) escapePlan = null;
     if (cramped) {
+      lootPlan = null;
       const waypoint = escapeWaypoint(run, dangerAt, stalled);
       if (waypoint && steer(run, moves, waypoint, 'escape-route')) return '正在脱困，向开阔处移动';
     }
+    const canLoot = settings.loot && run.drops.length > 0 && !canEnterPortal;
+    if (!canLoot) lootPlan = null;
+    if (canLoot && !cramped && pursueLoot(run, moves, dangerAt, stalled)) return '沿安全路线拾取掉落';
     if (settings.move && (urgent || stalled)) {
       steer(run, moves, goal, 'escape');
       return '避开怪物和攻击';
     }
-    const canLoot = settings.loot && run.drops.length > 0;
-    const paths = canLoot || canEnterPortal ? routeFromHero(run) : null;
     if (canEnterPortal) {
+      const paths = routeFromHero(run);
       const path = paths.cells.get(run.cellOf(run.portal.x, run.portal.z));
       steer(run, moves, firstWaypoint(run, run.portal, path), 'portal');
       return '前往结算传送门';
-    }
-    const loot = canLoot && findLoot(run, paths, dangerAt);
-    if (loot && steer(run, moves, firstWaypoint(run, loot.target, loot.path), 'loot')) {
-      return '前往拾取掉落';
     }
     if (!settings.move) {
       setMovement([]);
