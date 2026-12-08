@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         RO Forever 自动助手
 // @namespace    https://github.com/rzj0506/rof-auto
-// @version      1.5.0
+// @version      1.6.0
 // @description  自动重刷副本、按职业选择技能、走位和拾取 RO Forever 掉落。
 // @match        https://ro-forever.com/play/*
 // @run-at       document-idle
@@ -269,7 +269,7 @@
     swordman: '剑士', thief: '盗贼', wizard: '巫师',
   };
   const SETTING_KEY = 'rof-auto.preferences.v1';
-  const VERSION = '1.5.0';
+  const VERSION = '1.6.0';
   const TOGGLES = {
     repeat: '重复刷副本', skills: '自动选技能', rarity: '稀有度优先',
     move: '自动走位', loot: '自动拾取',
@@ -314,6 +314,7 @@
   let enemyMotion = new WeakMap();
   let pickAttempt;
   let observedPick;
+  let opening;
   let retryAttempt;
   let manualUntil = 0;
   let lastDirection = '';
@@ -332,13 +333,19 @@
     } catch {
       saved = null;
     }
-    const result = { priorities: Object.create(null) };
+    const result = {
+      openingSkills: saved?.openingSkills === true,
+      openingCount: normalizePriority(saved?.openingCount),
+    };
     for (const name of Object.keys(TOGGLES)) result[name] = saved?.[name] !== false;
-    for (const [job, priorities] of Object.entries(saved?.priorities ?? {})) {
-      if (!isGameId(job) || !priorities || typeof priorities !== 'object') continue;
-      const perJob = result.priorities[job] = Object.create(null);
-      for (const [id, value] of Object.entries(priorities)) {
-        if (isGameId(id)) perJob[id] = normalizePriority(value);
+    for (const key of ['priorities', 'openingPriorities']) {
+      const byJob = result[key] = Object.create(null);
+      for (const [job, priorities] of Object.entries(saved?.[key] ?? {})) {
+        if (!isGameId(job) || !priorities || typeof priorities !== 'object') continue;
+        const perJob = byJob[job] = Object.create(null);
+        for (const [id, value] of Object.entries(priorities)) {
+          if (isGameId(id)) perJob[id] = normalizePriority(value);
+        }
       }
     }
     const point = saved?.panelPosition;
@@ -426,6 +433,7 @@
     enemyMotion = new WeakMap();
     pickAttempt = null;
     observedPick = null;
+    opening = { hits: 0, rerolled: false, banished: false };
     retryAttempt = null;
     lastDirection = '';
   }
@@ -444,18 +452,29 @@
     return Number.isFinite(option.maxLevel) && current < option.maxLevel;
   }
 
-  function bestSkill(run) {
-    const priorities = settings.priorities[run.job.id] ?? {};
+  function bestSkill(run, priorities, openingFirst = false) {
     const order = new Map((run.job.skills ?? JOB_SKILLS[run.job.id] ?? []).map((id, index) => [id, index]));
     const candidates = run.pick.options.map((option, index) => ({
       option, index, priority: priorities[option.id] ?? 0, rarity: rankOption(option),
     }));
-    return candidates.filter(({ option, priority }) => priority > 0 && canUpgradeSkill(run, option)).sort((a, b) =>
-      (settings.rarity ? b.rarity - a.rarity : 0) ||
-      b.priority - a.priority ||
-      (order.get(a.option.id) ?? order.size) - (order.get(b.option.id) ?? order.size) ||
-      a.option.id.localeCompare(b.option.id)
-    )[0];
+    return candidates.filter(({ option, priority }) => priority > 0 && canUpgradeSkill(run, option)).sort((a, b) => {
+      const rarity = settings.rarity ? b.rarity - a.rarity : 0;
+      const priority = b.priority - a.priority;
+      return (openingFirst ? priority || rarity : rarity || priority) ||
+        (order.get(a.option.id) ?? order.size) - (order.get(b.option.id) ?? order.size) ||
+        a.option.id.localeCompare(b.option.id);
+    })[0];
+  }
+
+  function activeOpeningPriorities(job) {
+    if (!settings.openingSkills || opening.hits >= settings.openingCount) return null;
+    const priorities = settings.openingPriorities[job];
+    return priorities && Object.values(priorities).some(value => value > 0) ? priorities : null;
+  }
+
+  function banishCandidate(pick, priorities) {
+    return pick.options.findIndex(option => option.kind === 'skill' && isGameId(option.id) &&
+      (priorities[option.id] ?? 0) === 0);
   }
 
   function sendKey(type, code, key = code) {
@@ -478,11 +497,15 @@
     const pick = run?.pick;
     if (observedPick && observedPick.pick !== pick) {
       const { candidates, requested } = observedPick;
-      const learned = candidates.find(({ id, level }) => run?.skills?.get(id) > level);
+      const upgraded = ({ id, level }) => run?.skills?.get(id) > level;
+      const learned = candidates.find(candidate => candidate.index === requested?.index && upgraded(candidate)) ??
+        candidates.find(upgraded);
       if (learned) {
         const match = requested?.option.id === learned.id;
+        if (match && requested.opening) opening.hits++;
         const tier = ['普通', null, '稀有', '极稀有'][requested?.rarity];
-        const detail = match ? ' · ' + (tier ?? '普通') + ' · 优先级 ' + requested.priority :
+        const priority = requested?.opening ? '开局优先级 ' : '常规优先级 ';
+        const detail = match ? ' · ' + (tier ?? '普通') + ' · ' + priority + requested.priority :
           requested ? ' · 脚本原选 ' + skillName(requested.option.id) : ' · 外部选择';
         panel.lastPick.textContent = '最近已选第 ' + (learned.index + 1) + ' 项 · ' + skillName(learned.id) + detail;
       } else if (requested) {
@@ -509,24 +532,49 @@
     if (!settings.skills || picker?.pick !== pick) return '等待选择技能';
     if (run.banishing || picker.banishing) return '放逐模式中，等待手动操作';
     if (now - run.pickShownAt < pickDelay) return '等待技能面板';
-    const best = bestSkill(run);
+    if (pickAttempt?.pick === pick && now - pickAttempt.at < 900) return '等待技能选择生效';
     const pickupOnly = pick.options.length && pick.options.every(option => option.kind === 'pickup');
+    const priorities = settings.priorities[run.job.id] ?? {};
+    const openingPriorities = pickupOnly ? null : activeOpeningPriorities(run.job.id);
+    const openingPick = openingPriorities && bestSkill(run, openingPriorities, true);
+    if (openingPriorities && !openingPick) {
+      if (!opening.rerolled && run.rerolls > 0 && typeof picker.onReroll === 'function') {
+        opening.rerolled = true;
+        picker.onReroll();
+        if (run.pick !== pick) return '开局未刷到目标，已重抽';
+      }
+      if (!opening.banished && run.banishes > 0 && typeof picker.onBanish === 'function') {
+        const index = banishCandidate(pick, priorities);
+        if (index >= 0) {
+          opening.banished = true;
+          // The game's Banish button toggles the mode before onChoose handles the index.
+          picker.onBanish();
+          if (run.pick !== pick) return '等待新技能面板';
+          if (run.banishing) {
+            picker.onChoose(index);
+            if (run.pick !== pick) return '开局放逐 · ' + skillName(pick.options[index].id);
+            if (run.banishing) picker.onBanish();
+          }
+        }
+      }
+    }
+    const best = openingPick || bestSkill(run, priorities);
     if (!best && !pickupOnly && pick.options.some(option => canUpgradeSkill(run, option))) {
       return '本次可升级技能均设为 0，等待手动选择';
     }
     if (!best && !pickupOnly && !(run.rerolls > 0)) return '可选技能已满级，等待手动处理';
-    if (pickAttempt?.pick === pick && now - pickAttempt.at < 900) return '等待技能选择生效';
     pickAttempt = { pick, at: now };
     if (best || pickupOnly) {
       if (!best) {
         picker.onChoose(0);
         return '领取奖励';
       }
-      if (observedPick?.pick === pick) observedPick.requested = best;
+      if (observedPick?.pick === pick) observedPick.requested = { ...best, opening: Boolean(openingPick) };
       // The active picker's handler accepts an option index from this exact offer.
       picker.onChoose(best.index);
       observeSkillPick(run);
-      return '选择技能 · ' + skillName(best.option.id);
+      const action = openingPick ? '开局选技' : openingPriorities ? '开局未命中，常规选技' : '选择技能';
+      return action + ' · ' + skillName(best.option.id);
     }
     picker.onReroll?.();
     return '可选技能已满级，重掷';
@@ -1439,7 +1487,10 @@
     if (panel.job.textContent !== title) panel.job.textContent = title;
     panel.refresh.hidden = !town || Boolean(run);
     panel.refresh.disabled = !view.skillBar || !!townRead;
-    const state = run ? '已同步本局技能和等级' :
+    const progress = run && settings.skills && settings.openingSkills && settings.openingCount > 0 &&
+      Object.values(settings.openingPriorities[job] ?? {}).some(value => value > 0)
+      ? ' · 开局 ' + Math.min(opening.hits, settings.openingCount) + '/' + settings.openingCount : '';
+    const state = run ? '已同步本局技能和等级' + progress :
       townRead ? '正在读取角色技能…' :
       townSkillSnapshot ? '已读取当前角色的技能' : job ? '职业技能预览' : '';
     if (panel.skillState.textContent !== state) panel.skillState.textContent = state;
@@ -1461,31 +1512,46 @@
     return job;
   }
 
+  function bindNumberSetting(input, values, key) {
+    Object.assign(input, { type: 'number', min: '0', max: '999', step: '1', value: values[key] ?? 0 });
+    const apply = () => {
+      const value = normalizePriority(input.value);
+      if (value !== (values[key] ?? 0)) {
+        values[key] = value;
+        saveSettings();
+      }
+      return value;
+    };
+    input.addEventListener('input', apply);
+    input.addEventListener('change', () => { input.value = apply(); });
+  }
+
   function renderSkills(job, ids) {
     panel.skills.replaceChildren();
     panel.rows.clear();
     if (!ids.length) return;
     const priorities = settings.priorities[job] ??= Object.create(null);
+    const openingPriorities = settings.openingPriorities[job] ??= Object.create(null);
+    const header = document.createElement('div');
+    header.className = 'skill-row skill-header';
+    header.innerHTML = '<span>技能</span><span id="priority-heading">常规</span><span id="opening-heading">开局</span>';
+    panel.skills.append(header);
     for (const id of ids) {
-      const row = document.createElement('label');
+      const row = document.createElement('div');
+      row.className = 'skill-row';
       const details = document.createElement('span');
       const name = document.createElement('span');
+      name.id = 'skill-label-' + id;
       const level = document.createElement('small');
       const input = document.createElement('input');
       input.dataset.skillId = id;
-      Object.assign(input, { type: 'number', min: '0', max: '999', step: '1', value: priorities[id] ?? 0 });
-      const apply = () => {
-        const value = normalizePriority(input.value);
-        if (value !== (priorities[id] ?? 0)) {
-          priorities[id] = value;
-          saveSettings();
-        }
-        return value;
-      };
-      input.addEventListener('input', apply);
-      input.addEventListener('change', () => { input.value = apply(); });
+      input.setAttribute('aria-labelledby', name.id + ' priority-heading');
+      bindNumberSetting(input, priorities, id);
+      const openingInput = document.createElement('input');
+      openingInput.setAttribute('aria-labelledby', name.id + ' opening-heading');
+      bindNumberSetting(openingInput, openingPriorities, id);
       details.append(name, level);
-      row.append(details, input);
+      row.append(details, input, openingInput);
       panel.skills.append(row);
       panel.rows.set(id, { name, level });
     }
@@ -1576,8 +1642,13 @@
       'h2{font-size:13px;margin:12px 0 0;padding-top:9px;border-top:1px solid #46536b}',
       '.skill-state,.hint{font-size:12px;margin:3px 0 7px} .skill-state:empty,.skills small:empty{display:none}',
       '.last-pick:empty{display:none}',
-      '.skills label{display:flex;align-items:center;',
-      'justify-content:space-between;gap:8px;padding:3px 0} .skills input{width:56px}',
+      '.opening-options{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:8px}',
+      '.opening-options label{display:flex;align-items:center;gap:4px}',
+      '.opening-count{box-sizing:border-box;width:48px}',
+      '.skill-row{display:grid;grid-template-columns:minmax(0,1fr) 46px 46px;',
+      'align-items:center;gap:8px;padding:3px 0;overflow-wrap:anywhere}',
+      '.skill-row input{box-sizing:border-box;width:100%}',
+      '.skill-header{color:#b5c3da} .skill-header span:not(:first-child){text-align:center}',
       '.skills small{display:block;color:#b5c3da} .refresh{margin:4px 0}',
       '.handle{cursor:grab;touch-action:none;user-select:none}.handle:active{cursor:grabbing}',
       '</style>',
@@ -1585,7 +1656,10 @@
       '<button type="button" class="start">启动（F8）</button></header>',
       '<p class="status" role="status">已暂停</p><p class="last-pick"></p><div class="options"></div>',
       '<h2 class="job">请先选择角色</h2><button type="button" class="refresh" hidden>读取当前角色技能</button>',
-      '<p class="skill-state"></p><p class="hint">0 跳过。正数越大越优先。</p><div class="skills"></div></section>',
+      '<div class="opening-options"><label><input type="checkbox" class="opening-enabled">开局选技</label>',
+      '<label>前<input class="opening-count" aria-label="开局选技次数">次命中</label></div>',
+      '<p class="skill-state"></p><p class="hint">0 跳过，数字越大越优先。开局未命中时，只放逐常规优先级为 0 的技能。</p>',
+      '<div class="skills"></div></section>',
       '<button type="button" class="open handle" aria-expanded="false">RO 助手</button>',
     ].join('');
     const open = shadow.querySelector('.open');
@@ -1601,6 +1675,13 @@
     });
     start.addEventListener('click', toggleRunning);
     refresh.addEventListener('click', requestTownSkills);
+    const openingEnabled = shadow.querySelector('.opening-enabled');
+    openingEnabled.checked = settings.openingSkills;
+    openingEnabled.addEventListener('change', () => {
+      settings.openingSkills = openingEnabled.checked;
+      saveSettings();
+    });
+    bindNumberSetting(shadow.querySelector('.opening-count'), settings, 'openingCount');
     const options = shadow.querySelector('.options');
     for (const [key, text] of Object.entries(TOGGLES)) {
       const label = document.createElement('label');
@@ -1628,8 +1709,8 @@
     const view = readGame();
     const run = view.hud?.run ?? view.result?.run;
     changeRun(run);
-    const job = syncRole(view, run);
     observeSkillPick(run);
+    const job = syncRole(view, run);
     if (!enabled) return;
     if (document.hidden || panel.drag.isDragging() || manualKeys.size || performance.now() < manualUntil) {
       setMovement([]);
